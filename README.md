@@ -17,9 +17,9 @@ IXHumanAgentBinder(binder).isVerifiedHuman(agentWallet); // true = Agent ID hold
    the human confirms consent in xHuman.
 3. The **agent wallet itself** calls `bind(tokenId, deadline, signature)` – proving it controls the Agent ID.
 4. The binding is one-to-one (one agent ↔ one SBT token). Either side can end it: the agent via `unbind()`, the signer
-   via `revoke(agent)` when the human withdraws consent.
+   via `revoke(agent)` when the human withdraws consent (this also invalidates any unused attestation).
 
-`isVerifiedHuman` is a live check, never reverts, and returns `false` if the Agent ID is gone, the SBT was burned, or the
+`isVerifiedHuman` is a live check (returns false instead of reverting when the registry or SBT revert) and returns `false` if the Agent ID is gone, the SBT was burned, or the
 SBT holder changed since binding.
 
 ## Contracts (BNB Chain mainnet, chain 56)

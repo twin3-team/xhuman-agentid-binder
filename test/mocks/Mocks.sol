@@ -5,6 +5,7 @@ contract MockRegistry {
     mapping(address => string) public handles;
     mapping(address => uint256) public bal;
     bool public broken;
+    bool public handleBroken;
 
     function set(address a, string calldata h) external {
         handles[a] = h;
@@ -14,6 +15,10 @@ contract MockRegistry {
     function clear(address a) external {
         delete handles[a];
         bal[a] = 0;
+    }
+
+    function setHandleBroken(bool b) external {
+        handleBroken = b;
     }
 
     function setBroken(bool b) external {
@@ -26,6 +31,7 @@ contract MockRegistry {
     }
 
     function handleOf(address a) external view returns (string memory) {
+        require(!handleBroken, "handle broken");
         return handles[a];
     }
 }

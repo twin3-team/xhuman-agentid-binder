@@ -20,6 +20,7 @@ contract XHumanAgentBinderTest is Test {
 
     event Bound(address indexed agent, uint256 indexed tokenId, address sbtOwner, string handle);
     event Unbound(address indexed agent, uint256 indexed tokenId, address indexed by);
+    event NonceInvalidated(address indexed agent, uint256 newNonce);
     event SignerChanged(address indexed oldSigner, address indexed newSigner);
 
     function setUp() public {
@@ -239,10 +240,41 @@ contract XHumanAgentBinderTest is Test {
         b.revoke(agent);
     }
 
-    function test_revoke_not_bound() public {
+    function test_revoke_while_unbound_invalidates_pending_attestation() public {
+        uint256 dl = block.timestamp + 1 hours;
+        bytes memory sig = _sig(agent, 1, holder, dl);
+        vm.expectEmit(true, false, false, true);
+        emit NonceInvalidated(agent, 1);
         vm.prank(signer);
-        vm.expectRevert(XHumanAgentBinder.NotBound.selector);
         b.revoke(agent);
+        vm.prank(agent);
+        vm.expectRevert(XHumanAgentBinder.BadSigner.selector);
+        b.bind(1, dl, sig);
+        // a fresh attestation still works
+        _bind(agent, 1, holder);
+        assertTrue(b.isVerifiedHuman(agent));
+    }
+
+    function test_revoke_bound_also_advances_nonce() public {
+        _bind(agent, 1, holder);
+        assertEq(b.nonces(agent), 1);
+        vm.prank(signer);
+        b.revoke(agent);
+        assertEq(b.nonces(agent), 2);
+    }
+
+    function test_bind_survives_handleOf_failure() public {
+        reg.setHandleBroken(true);
+        _bind(agent, 1, holder);
+        assertTrue(b.isVerifiedHuman(agent));
+    }
+
+    function test_same_owner_reissue_restores_binding_documented() public {
+        _bind(agent, 1, holder);
+        sbt.burn(1);
+        assertFalse(b.isVerifiedHuman(agent));
+        sbt.mint(holder, 1); // documented limitation: ids are assumed never re-issued
+        assertTrue(b.isVerifiedHuman(agent));
     }
 
     function test_verified_false_after_sbt_burn() public {

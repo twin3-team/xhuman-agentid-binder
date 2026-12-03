@@ -48,6 +48,7 @@ contract XHumanAgentBinder is EIP712, Ownable2Step {
     // ---- events ----
     event Bound(address indexed agent, uint256 indexed tokenId, address sbtOwner, string handle);
     event Unbound(address indexed agent, uint256 indexed tokenId, address indexed by);
+    event NonceInvalidated(address indexed agent, uint256 newNonce);
     event SignerChanged(address indexed oldSigner, address indexed newSigner);
 
     // ---- errors ----
@@ -96,7 +97,7 @@ contract XHumanAgentBinder is EIP712, Ownable2Step {
 
         _bindings[agent] = Binding(tokenId, sbtOwner, uint64(block.timestamp));
         agentOf[tokenId] = agent;
-        emit Bound(agent, tokenId, sbtOwner, AGENT_ID_REGISTRY.handleOf(agent));
+        emit Bound(agent, tokenId, sbtOwner, _handle(agent));
     }
 
     /// @notice The agent removes its own binding.
@@ -104,10 +105,13 @@ contract XHumanAgentBinder is EIP712, Ownable2Step {
         _unbind(msg.sender, msg.sender);
     }
 
-    /// @notice The attestation signer revokes a binding (e.g. the human withdrew consent in xHuman).
+    /// @notice The attestation signer withdraws consent for `agent`: ends an existing binding AND invalidates any
+    ///         outstanding (unused) attestation by advancing the agent's nonce. Safe to call while unbound.
     function revoke(address agent) external {
         if (msg.sender != signer) revert NotAuthorized();
-        _unbind(agent, msg.sender);
+        uint256 newNonce = ++nonces[agent];
+        emit NonceInvalidated(agent, newNonce);
+        if (_bindings[agent].tokenId != 0) _unbind(agent, msg.sender);
     }
 
     function _unbind(address agent, address by) private {
@@ -133,7 +137,9 @@ contract XHumanAgentBinder is EIP712, Ownable2Step {
     // ------------------------------------------------------------------
 
     /// @return true iff `agent` still holds an Agent ID, is bound, and the bound SBT still belongs to the
-    ///         same holder it was bound to. Never reverts.
+    ///         same holder it was bound to. Does not revert when the registry/SBT revert (returns false).
+    /// @dev Assumes SBT token ids are never re-issued (true for the Twin3 SBT: ids are monotonic). If a token id
+    ///      were burned and re-minted to the same holder, the old binding would read as valid again.
     function isVerifiedHuman(address agent) external view returns (bool) {
         Binding memory b = _bindings[agent];
         if (b.tokenId == 0) return false;
@@ -167,6 +173,14 @@ contract XHumanAgentBinder is EIP712, Ownable2Step {
         returns (bytes32)
     {
         return _hashTypedDataV4(keccak256(abi.encode(BIND_TYPEHASH, agent, tokenId, sbtOwner, nonces[agent], deadline)));
+    }
+
+    function _handle(address agent) private view returns (string memory h) {
+        try AGENT_ID_REGISTRY.handleOf(agent) returns (string memory v) {
+            return v;
+        } catch {
+            return "";
+        }
     }
 
     function _sbtOwner(uint256 tokenId) private view returns (address o) {

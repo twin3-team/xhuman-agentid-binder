@@ -1,0 +1,13 @@
+name: ci
+on: [push, pull_request]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { submodules: recursive }
+      - uses: foundry-rs/foundry-toolchain@v1
+      - run: forge build --sizes
+      - run: forge test -vv
+      - name: Fork tests (BSC mainnet, read-only)
+        run: BSC_RPC_URL=https://bsc-rpc.publicnode.com forge test --match-contract ForkTest -vv

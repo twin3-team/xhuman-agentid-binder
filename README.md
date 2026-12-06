@@ -73,6 +73,25 @@ Upstream trust: Human SBTs are soulbound (ERC-5192) and issued by xHuman's human
 `isVerifiedHuman(agent) == true` therefore means "this Agent ID wallet was linked, with the SBT holder's consent, to a
 Human SBT issued by xHuman's humanity verification".
 
+## Reproduce the on-chain evidence
+
+All read-only; no keys, no writes.
+
+```bash
+# 1. Live contract == this repo (creation bytecode + constructor args == deploy tx input; runtime code with immutables masked)
+git worktree add ../binder-v1.1 213695c && (cd ../binder-v1.1 && git submodule update --init --recursive && "$OLDPWD"/scripts/verify-bytecode.sh)
+
+# 2. Hackathon interaction statistics (Submission Period 2026-11-18 08:00 UTC – 2026-12-09 08:00 UTC)
+node scripts/binder-stats.mjs --crosscheck --out binder-stats.json     # Node >= 18, zero dependencies
+node --test test/binder-stats.test.mjs                                 # decoder self-test
+```
+
+`binder-stats.json` lists every `Bound` / `Unbound` transaction (hash, block, time), the unique interacting addresses,
+each address's Agent ID registry check (`balanceOf > 0`, and its handle), active bindings, and the gap to the
+30-address Innovation Award threshold. An address counts once, only if it sent a successful bind/unbind transaction
+itself (msg.sender of `bind()`; the contract already enforces `balanceOf > 0` there) and holds an Agent ID; deployer and every past or present owner/signer
+are excluded. State reads are pinned to one evaluation block.
+
 ## Develop
 
 ```sh

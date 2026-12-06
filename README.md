@@ -41,7 +41,7 @@ SBT holder changed since binding.
                                                                                        │ reads (view only)
                                           Agent ID registry  ◄── balanceOf / handleOf ─┤
                                           Human SBT          ◄── ownerOf ──────────────┘
- any dApp / agent ── isVerifiedHuman(agent) · humanOf · agentOf ──► live yes/no (never reverts)
+ any dApp / agent ── isVerifiedHuman(agent) ──► live yes/no (never reverts); humanOf / agentOf = lookups only
  any web client  ── https://xhuman.id/agent/<name>.ai[.json] ─────► public "verified human" card (derived from the chain)
 ```
 
@@ -97,7 +97,7 @@ Read from chain; all contracts are source-verified on BscScan. The binder is non
 | Role | Address | Can | Cannot |
 |---|---|---|---|
 | `owner` (Ownable2Step) | `0x81714A558A9a53643e9D30154F0B54C61cb50123` | `setSigner(newSigner)` (also advances `signerEpoch`, voiding all existing bindings); `transferOwnership` (new owner must `acceptOwnership`) | Renounce ownership (reverts `RenounceDisabled`); bind/unbind anyone; upgrade; change the Agent ID registry or Human SBT addresses (immutable); move funds |
-| `signer` | `0xe1580B21b5094A79be07ABf7d959C7DB8C679E0A` (xHuman backend key in Secret Manager) | Sign EIP-712 `Bind` attestations (10-minute TTL) only after the SBT holder signs in to xHuman and confirms; `revoke(agent)` | Bind by itself (the Agent ID wallet must send `bind()`); unbind after it has been rotated out |
+| `signer` | `0xe1580B21b5094A79be07ABf7d959C7DB8C679E0A` (xHuman backend attestation key) | Sign EIP-712 `Bind` attestations (10-minute TTL) only after the SBT holder signs in to xHuman and confirms; `revoke(agent)` | Bind by itself (the Agent ID wallet must send `bind()`); unbind after it has been rotated out |
 | Human SBT holder | holder of the bound token | `unbindByHuman(agent)` at any time | Bind without the agent wallet's own transaction |
 | Agent ID wallet | any Binance Agent ID holder | `bind()` with a valid attestation; `unbind()` | Bind without an attestation; bind a second SBT |
 
@@ -153,10 +153,10 @@ On chain 97 the script deploys `TestnetAgentIdRegistry` (a stand-in; the real re
 * **Non-upgradeable, no funds.** No proxy, no payable functions, no token logic; registry and Human SBT addresses are immutable.
 * **Agent-side proof of control.** The Agent ID wallet itself must send `bind()`; the xHuman signer alone can never bind anyone.
 * **Human consent.** The attestation is issued only after the Human SBT holder logs in to xHuman and confirms.
-* **EIP-712 attestation** `Bind(agent, tokenId, sbtOwner, nonce, deadline)` bound to chain id + contract (no cross-chain / cross-contract replay), per-agent monotonically increasing `nonce` (no replay), `deadline` (10-minute TTL in the xHuman backend), and the SBT owner at bind time (detects burn / re-mint / holder change).
-* **Live verification.** `isVerifiedHuman` is a pure view that returns `false` (instead of reverting) if the Agent ID is gone, the SBT was burned or changed holder, or the signer epoch moved on.
+* **EIP-712 attestation** `Bind(agent, tokenId, sbtOwner, nonce, deadline)` bound to chain id + contract (no cross-chain / cross-contract replay), per-agent monotonically increasing `nonce` (no replay), `deadline` (10-minute TTL in the xHuman backend), and the SBT owner at bind time (detects burn / holder change; assumes Human SBT token ids are never re-issued, see [Known limitations](#known-limitations)).
+* **Live verification.** `isVerifiedHuman` is a `view` (the authorization check — `humanOf`/`agentOf` are only lookups of the current-epoch binding record and do not re-check the Agent ID or SBT holder) that returns `false` (instead of reverting) if the Agent ID is gone, the SBT was burned or changed holder, or the signer epoch moved on.
 * **Signer compromise containment.** `setSigner` advances `signerEpoch`, retiring every binding made under the old signer at once.
-* **Owner cannot renounce** (`RenounceDisabled`) and can only rotate the signer (2-step transfer).
+* **Owner cannot renounce** (`RenounceDisabled`) and can only rotate the signer (immediate, owner-only); ownership transfer itself is 2-step (`Ownable2Step`).
 * **Privacy.** On-chain data is public by nature: the `Bound` event links an Agent ID wallet to an SBT token id and the SBT holder's address. xHuman's public card/JSON does not reveal the human's identity, token number or custodial wallet, and offers no name→wallet resolver for unbound agents. Trust assumption: xHuman's attestation signer decides who may be bound; see [Known limitations](#known-limitations).
 * Reported issues: open a GitHub issue or contact the xHuman.ID team via <https://xhuman.id>.
 
@@ -169,7 +169,7 @@ On chain 97 the script deploys `TestnetAgentIdRegistry` (a stand-in; the real re
 | xHuman signer | `revoke(agent)` | Ends the binding (if any) and voids outstanding attestations; safe to call while unbound |
 | Owner | `setSigner(newSigner)` | Advances `signerEpoch`: **every** binding from the old signer reads as unbound immediately (`isVerifiedHuman` → `false`) and can be re-bound with a fresh attestation |
 
-Each end emits `Unbound(agent, tokenId, by)`; `NonceInvalidated` accompanies nonce bumps. A binding also stops counting automatically (no transaction needed) when the Agent ID or SBT moves or burns. Never rotate back to a retired signer key.
+Explicit removals (`unbind`, `unbindByHuman`, `revoke`) emit `Unbound(agent, tokenId, by)`; `unbindByHuman`/`revoke` also emit `NonceInvalidated` (a successful `bind` increments the nonce silently). Signer rotation emits `SignerChanged` and voids bindings without per-binding events. A binding also stops counting without any transaction when the Agent ID leaves the wallet or the SBT changes holder or is burned (`isVerifiedHuman` → `false`). Never rotate back to a retired signer key.
 
 ## Test results
 
@@ -182,7 +182,7 @@ Last run 2026-12-06 (Asia/Taipei) on commit `b342079` plus the example PRs:
 | `forge coverage` — `src/XHumanAgentBinder.sol` | 100% lines (87/87), 100% statements (116/116), 100% branches (30/30), 100% functions (17/17) |
 | `examples/third-party-agent` — `npm test` (mocked RPC/HTTP) | **44 passed**, 0 failed |
 
-CI runs all of the above on every push (`.github/workflows/ci.yml`).
+CI (`.github/workflows/ci.yml`) runs the build, the Solidity unit tests, the fork tests and the example's tests on every push; coverage is measured locally with `forge coverage --no-match-coverage "test|lib|script"`.
 
 ## API / JSON schema
 
@@ -193,7 +193,7 @@ CI runs all of the above on every push (`.github/workflows/ci.yml`).
 `SignerChanged(address indexed oldSigner, address indexed newSigner, uint64 newEpoch)`;
 and `bindingOf(agent) → (tokenId, sbtOwner, boundAt)`.
 
-**xHuman public card JSON** (read-only, CORS `*`, ~30 s cache; a cached observation, not a guarantee):
+**xHuman public card JSON** (read-only, CORS `*`, ~30 s cache; a cached observation, not a guarantee; example values below are illustrative):
 
 ```
 GET https://xhuman.id/agent/<name>.ai.json      GET https://xhuman.id/agent/<0xaddress>.json
@@ -233,7 +233,8 @@ cd examples/third-party-agent && npm test && node src/cli.mjs verify twin3.ai   
 * **Trust in xHuman's signer.** A binding exists only because xHuman's attestation signer signed it; "verified human" means "issued by xHuman's humanity verification". The owner can rotate the signer, which voids all bindings by design.
 * **Public chain data.** A binding publicly links an Agent ID wallet to a Human SBT token id and its holder address; that cannot be undone on-chain, only ended (`unbind*`/`revoke`).
 * **Live view, not a guarantee.** `isVerifiedHuman` can turn `false` at any time; the card/JSON is a ~30-second cached observation.
-* **Custodial wallets.** xHuman wallets are custodial, so those users end bindings through xHuman (backend `revoke`, behind an operator flag that needs signer gas) or via the agent wallet's `unbind()`; `unbindByHuman` needs the holder's own wallet transaction.
+* **Custodial wallets.** xHuman wallets are custodial, so those users end bindings through xHuman (a backend-initiated `revoke`, when the operator has enabled it) or via the agent wallet's `unbind()`; `unbindByHuman` needs the holder's own wallet transaction.
+* **Token-id re-issue assumption.** `isVerifiedHuman` assumes Human SBT token ids are never re-issued (true for the Twin3 SBT: ids are monotonic). If a token id were burned and re-minted to the same holder, the old binding would read as valid again (documented in the contract tests).
 * **Third-party example** authenticates a claimed Agent ID; production gates must also require a wallet signature proving control of the Agent ID.
 * **Not audited** by an external security firm; reviewed internally across models, 100% test coverage on the contract.
 * BNB Chain only; the Agent ID registry is mainnet-only (testnet uses a stand-in).

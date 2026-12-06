@@ -21,7 +21,7 @@ contract XHumanAgentBinderTest is Test {
     event Bound(address indexed agent, uint256 indexed tokenId, address sbtOwner, string handle);
     event Unbound(address indexed agent, uint256 indexed tokenId, address indexed by);
     event NonceInvalidated(address indexed agent, uint256 newNonce);
-    event SignerChanged(address indexed oldSigner, address indexed newSigner);
+    event SignerChanged(address indexed oldSigner, address indexed newSigner, uint64 newEpoch);
 
     function setUp() public {
         signer = vm.addr(signerPk);
@@ -303,11 +303,13 @@ contract XHumanAgentBinderTest is Test {
 
     function test_setSigner() public {
         address ns = address(0x5151);
-        vm.expectEmit(true, true, false, false);
-        emit SignerChanged(signer, ns);
+        assertEq(b.signerEpoch(), 0);
+        vm.expectEmit(true, true, false, true);
+        emit SignerChanged(signer, ns, 1);
         vm.prank(owner);
         b.setSigner(ns);
         assertEq(b.signer(), ns);
+        assertEq(b.signerEpoch(), 1);
     }
 
     function test_setSigner_onlyOwner() public {
@@ -361,5 +363,220 @@ contract XHumanAgentBinderTest is Test {
         b.bind(id, dl, sig);
         assertEq(b.agentOf(id), who);
         assertEq(b.humanOf(who), id);
+    }
+
+    // ------------------------------------------------------------------
+    // v1.1: signer epoch, unbindByHuman, renounce disabled, domain binding
+    // ------------------------------------------------------------------
+
+    uint256 newSignerPk = 0xB0B;
+
+    function _rotate() internal {
+        vm.prank(owner);
+        b.setSigner(vm.addr(newSignerPk));
+    }
+
+    function _bindWith(uint256 pk, address a, uint256 id, address o) internal {
+        uint256 dl = block.timestamp + 1 hours;
+        bytes memory sig = _sigWith(pk, a, id, o, dl);
+        vm.prank(a);
+        b.bind(id, dl, sig);
+    }
+
+    function test_rotation_voids_all_existing_bindings() public {
+        _bind(agent, 1, holder);
+        _bind(agent2, 2, holder2);
+        assertTrue(b.isVerifiedHuman(agent));
+        _rotate();
+        assertFalse(b.isVerifiedHuman(agent));
+        assertFalse(b.isVerifiedHuman(agent2));
+        assertEq(b.humanOf(agent), 0);
+        assertEq(b.agentOf(1), address(0));
+        (uint256 t, address o, uint64 at) = b.bindingOf(agent);
+        assertEq(t, 0);
+        assertEq(o, address(0));
+        assertEq(at, 0);
+    }
+
+    function test_rotation_then_same_agent_rebinds_with_new_signer() public {
+        _bind(agent, 1, holder);
+        _rotate();
+        _bindWith(newSignerPk, agent, 1, holder);
+        assertTrue(b.isVerifiedHuman(agent));
+        assertEq(b.humanOf(agent), 1);
+        assertEq(b.agentOf(1), agent);
+    }
+
+    function test_rotation_frees_token_for_other_agent_and_clears_stale_link() public {
+        _bind(agent, 1, holder);
+        _rotate();
+        _bindWith(newSignerPk, agent2, 1, holder);
+        assertEq(b.agentOf(1), agent2);
+        assertTrue(b.isVerifiedHuman(agent2));
+        // the stale agent's record was cleared, so it can bind a different token cleanly
+        assertEq(b.humanOf(agent), 0);
+        _bindWith(newSignerPk, agent, 2, holder2);
+        assertEq(b.agentOf(2), agent);
+        assertEq(b.agentOf(1), agent2);
+        assertTrue(b.isVerifiedHuman(agent));
+    }
+
+    function test_rotation_stale_agent_moves_to_new_token_releases_old_reverse_link() public {
+        _bind(agent, 1, holder);
+        _rotate();
+        _bindWith(newSignerPk, agent, 2, holder2);
+        assertEq(b.agentOf(1), address(0));
+        assertEq(b.agentOf(2), agent);
+        _bindWith(newSignerPk, agent2, 1, holder);
+        assertEq(b.agentOf(1), agent2);
+        assertTrue(b.isVerifiedHuman(agent));
+        assertTrue(b.isVerifiedHuman(agent2));
+    }
+
+    function test_rotation_back_to_old_signer_keeps_old_bindings_void() public {
+        _bind(agent, 1, holder);
+        _rotate();
+        vm.prank(owner);
+        b.setSigner(signer);
+        assertEq(b.signerEpoch(), 2);
+        assertFalse(b.isVerifiedHuman(agent));
+    }
+
+    function test_old_attestation_rejected_after_rotation() public {
+        uint256 dl = block.timestamp + 1 hours;
+        bytes memory sig = _sig(agent, 1, holder, dl);
+        _rotate();
+        vm.prank(agent);
+        vm.expectRevert(XHumanAgentBinder.BadSigner.selector);
+        b.bind(1, dl, sig);
+    }
+
+    function test_unbind_stale_binding_by_agent_cleans_up() public {
+        _bind(agent, 1, holder);
+        _rotate();
+        vm.prank(agent);
+        b.unbind();
+        _bindWith(newSignerPk, agent2, 1, holder);
+        assertEq(b.agentOf(1), agent2);
+    }
+
+    function test_unbindByHuman() public {
+        _bind(agent, 1, holder);
+        vm.expectEmit(true, false, false, true);
+        emit NonceInvalidated(agent, 2);
+        vm.expectEmit(true, true, true, true);
+        emit Unbound(agent, 1, holder);
+        vm.prank(holder);
+        b.unbindByHuman(agent);
+        assertFalse(b.isVerifiedHuman(agent));
+        assertEq(b.humanOf(agent), 0);
+        assertEq(b.agentOf(1), address(0));
+        assertEq(b.nonces(agent), 2);
+        // token is free again
+        _bind(agent2, 1, holder);
+        assertEq(b.agentOf(1), agent2);
+    }
+
+    function test_unbindByHuman_not_holder() public {
+        _bind(agent, 1, holder);
+        vm.prank(holder2);
+        vm.expectRevert(XHumanAgentBinder.NotAuthorized.selector);
+        b.unbindByHuman(agent);
+        vm.prank(agent);
+        vm.expectRevert(XHumanAgentBinder.NotAuthorized.selector);
+        b.unbindByHuman(agent);
+        vm.prank(signer);
+        vm.expectRevert(XHumanAgentBinder.NotAuthorized.selector);
+        b.unbindByHuman(agent);
+    }
+
+    function test_unbindByHuman_not_bound() public {
+        vm.prank(holder);
+        vm.expectRevert(XHumanAgentBinder.NotBound.selector);
+        b.unbindByHuman(agent);
+    }
+
+    function test_unbindByHuman_burned_sbt_reverts() public {
+        _bind(agent, 1, holder);
+        sbt.burn(1);
+        vm.prank(holder);
+        vm.expectRevert(XHumanAgentBinder.NotAuthorized.selector);
+        b.unbindByHuman(agent);
+    }
+
+    function test_unbindByHuman_invalidates_pending_attestation() public {
+        _bind(agent, 1, holder);
+        uint256 dl = block.timestamp + 1 hours;
+        bytes memory pending = _sig(agent, 1, holder, dl); // signed for nonce 1
+        vm.prank(holder);
+        b.unbindByHuman(agent);
+        vm.prank(agent);
+        vm.expectRevert(XHumanAgentBinder.BadSigner.selector);
+        b.bind(1, dl, pending);
+    }
+
+    function test_replay_after_unbindByHuman_fails() public {
+        uint256 dl = block.timestamp + 1 hours;
+        bytes memory sig = _sig(agent, 1, holder, dl);
+        vm.prank(agent);
+        b.bind(1, dl, sig);
+        vm.prank(holder);
+        b.unbindByHuman(agent);
+        vm.prank(agent);
+        vm.expectRevert(XHumanAgentBinder.BadSigner.selector);
+        b.bind(1, dl, sig);
+    }
+
+    function test_renounceOwnership_disabled() public {
+        vm.prank(owner);
+        vm.expectRevert(XHumanAgentBinder.RenounceDisabled.selector);
+        b.renounceOwnership();
+        assertEq(b.owner(), owner);
+        vm.prank(agent);
+        vm.expectRevert();
+        b.renounceOwnership();
+    }
+
+    function test_signature_bound_to_chain_id() public {
+        uint256 dl = block.timestamp + 1 hours;
+        bytes memory sig = _sig(agent, 1, holder, dl); // signed under chainid 31337 domain
+        vm.chainId(56);
+        vm.prank(agent);
+        vm.expectRevert(XHumanAgentBinder.BadSigner.selector);
+        b.bind(1, dl, sig);
+    }
+
+    function test_signature_bound_to_contract_address() public {
+        XHumanAgentBinder other = new XHumanAgentBinder(address(reg), address(sbt), signer, owner);
+        uint256 dl = block.timestamp + 1 hours;
+        bytes32 d = other.bindDigest(agent, 1, holder, dl);
+        (uint8 v, bytes32 r, bytes32 s_) = vm.sign(signerPk, d);
+        vm.prank(agent);
+        vm.expectRevert(XHumanAgentBinder.BadSigner.selector);
+        b.bind(1, dl, abi.encodePacked(r, s_, v));
+    }
+
+    function test_signature_high_s_rejected() public {
+        uint256 dl = block.timestamp + 1 hours;
+        bytes32 d = b.bindDigest(agent, 1, holder, dl);
+        (uint8 v, bytes32 r, bytes32 s_) = vm.sign(signerPk, d);
+        uint256 n = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141;
+        bytes32 hs = bytes32(n - uint256(s_));
+        uint8 hv = v == 27 ? 28 : 27;
+        vm.prank(agent);
+        vm.expectRevert();
+        b.bind(1, dl, abi.encodePacked(r, hs, hv));
+    }
+
+    function testFuzz_rotation_always_voids(uint8 rotations) public {
+        vm.assume(rotations > 0 && rotations < 20);
+        _bind(agent, 1, holder);
+        for (uint256 i; i < rotations; i++) {
+            vm.prank(owner);
+            b.setSigner(address(uint160(0x1000 + i)));
+        }
+        assertEq(b.signerEpoch(), rotations);
+        assertFalse(b.isVerifiedHuman(agent));
+        assertEq(b.humanOf(agent), 0);
     }
 }

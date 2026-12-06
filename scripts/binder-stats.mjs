@@ -21,6 +21,7 @@ const RPC = arg("--rpc", process.env.BSC_RPC_URL || "https://bsc-rpc.publicnode.
 const OUT = arg("--out", "");
 const THRESHOLD = Number(arg("--threshold", 30));
 const CROSSCHECK = process.argv.includes("--crosscheck");
+const ALLOW_LATEST = process.argv.includes("--allow-latest");
 
 const BINDER = "0x041ee45770f954419cd1040598ebb64a0a777fb0";
 const REGISTRY = "0x60b9262456de011f7d15a54cdd8c48baaa8b022f";
@@ -139,21 +140,23 @@ async function main() {
     s.txHashes.add(e.txHash); s.blocks.add(e.blockNumber); sender.set(who, s);
   }
   const addresses = [];
+  // Historical state is required so eligibility is judged at the evaluation block, not at a moving "latest".
   let archive = true;
+  try { await call(REGISTRY, SEL.balanceOf + pad("0x" + "0".repeat(40)), evalTag); } catch { archive = false; }
+  if (!archive && !ALLOW_LATEST) throw new Error("RPC cannot serve historical state; use an archive RPC (--rpc) or pass --allow-latest (results then flagged historicalStateAvailable=false)");
+  const stateTag = archive ? evalTag : "latest";
   for (const s of sender.values()) {
-    const bal = async (block) => BigInt(await call(REGISTRY, SEL.balanceOf + pad(s.address), block));
-    const balLatest = await bal("latest");
-    let balEval = null, holdsAtAnyTx = null;
-    try { balEval = await bal(evalTag); holdsAtAnyTx = false; for (const b of s.blocks) if ((await bal(hex(b))) > 0n) holdsAtAnyTx = true; }
-    catch { archive = false; /* RPC is not an archive node: fall back to the latest state */ }
-    let handle = ""; try { handle = decodeString(await call(REGISTRY, SEL.handleOf + pad(s.address), archive ? evalTag : "latest"), 0); } catch { /* none */ }
+    const bal = async block => BigInt(await call(REGISTRY, SEL.balanceOf + pad(s.address), block));
+    const balEval = await bal(stateTag);
+    let holdsAtAnyTx = null; // null = not checked (only with --allow-latest)
+    if (archive) { holdsAtAnyTx = false; for (const b of s.blocks) if ((await bal(hex(b))) > 0n) holdsAtAnyTx = true; }
+    let handle = ""; try { handle = decodeString(await call(REGISTRY, SEL.handleOf + pad(s.address), stateTag), 0); } catch { /* none */ }
     const isInfra = infra.has(s.address);
-    const holds = (balEval ?? balLatest) > 0n && holdsAtAnyTx !== false;
-    const stateTag = archive ? evalTag : "latest";
+    const holds = balEval > 0n && holdsAtAnyTx !== false;
     const humanOf = BigInt(await call(BINDER, SEL.humanOf + pad(s.address), stateTag));
     const verified = BigInt(await call(BINDER, SEL.isVerifiedHuman + pad(s.address), stateTag)) === 1n;
-    addresses.push({ address: s.address, agentIdBalanceAtEvalBlock: balEval === null ? null : String(balEval), agentIdBalanceLatest: String(balLatest), holdsAgentIdAtAnInteractionBlock: holdsAtAnyTx,
-      agentIdHandle: handle || null, isInfrastructureAddress: isInfra, txHashes: [...s.txHashes], activeBindingTokenId: humanOf === 0n ? null : String(humanOf), isVerifiedHumanAtEvalBlock: verified,
+    addresses.push({ address: s.address, agentIdBalanceAtStateBlock: String(balEval), holdsAgentIdAtAnInteractionBlock: holdsAtAnyTx,
+      agentIdHandle: handle || null, isInfrastructureAddress: isInfra, txHashes: [...s.txHashes], activeBindingTokenId: humanOf === 0n ? null : String(humanOf), isVerifiedHumanAtStateBlock: verified,
       countsTowardThreshold: holds && !isInfra });
   }
   const valid = addresses.filter(a => a.countsTowardThreshold);

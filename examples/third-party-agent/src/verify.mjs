@@ -11,7 +11,7 @@ export const STATUSES = Object.freeze([
   "verified",            // valid binding, confirmed on chain (and, if reachable, by xHuman's JSON)
   "not_bound",           // Agent ID exists but was never bound to a verified human
   "revoked",             // was bound, then unbound/revoked (binding no longer exists)
-  "stale",               // binding record exists but no longer counts (signer rotated, Agent ID/SBT moved or burned)
+  "stale",               // a binding existed but no longer counts (signer rotated, Agent ID lost, SBT moved/burned)
   "agent_id_not_found",  // no such Agent ID / the wallet holds none
   "mismatch",            // xHuman JSON contradicts the chain -> fail closed
   "unavailable",         // chain could not be read -> cannot verify -> fail closed
@@ -22,18 +22,25 @@ function chainStatus(r) {
   if (!r.found) return { status: "agent_id_not_found", reason: "No Agent ID is registered under this name." };
   if (!r.bound) {
     if (!r.detail.agentIdHeld) return { status: "agent_id_not_found", reason: "This wallet holds no Binance Agent ID." };
-    if (r.history?.endedAfterLastBind) {
+    if (!r.history) return { status: "not_bound", reason: "No live binding to an xHuman-verified human (event history unavailable, so \"never bound\", \"ended\" and \"voided by signer rotation\" cannot be told apart)." };
+    if (r.history.endedAfterLastBind) {
       const by = r.history.lastUnbound.by;
       const who = by.toLowerCase() === r.address.toLowerCase() ? "the agent itself" : "the SBT holder or the xHuman signer";
       return { status: "revoked", reason: `The binding was ended by ${who} (Unbound event at block ${r.history.lastUnbound.blockNumber}).` };
     }
-    return { status: "not_bound", reason: r.history ? "This Agent ID has never been bound to an xHuman-verified human." : "This Agent ID has no live binding to an xHuman-verified human." };
+    if (r.history.bindCount > 0) {
+      return { status: "stale", reason: `A Bound event exists (block ${r.history.lastBound.blockNumber}) but the binding is no longer live: it was voided by an xHuman signer rotation (signerEpoch advanced).` };
+    }
+    return { status: "not_bound", reason: "This Agent ID has never been bound to an xHuman-verified human." };
   }
-  if (r.verified && r.detail.reverseMatches !== false) return { status: "verified", reason: "Binding is live: Agent ID held, Human SBT held by the bound owner, signer epoch current." };
-  let why = "binding no longer counts";
-  if (!r.detail.agentIdHeld) why = "the wallet no longer holds the Agent ID";
-  else if (r.detail.sbtHolderMatches === false) why = "the Human SBT is no longer held by the owner it was bound to (or was burned)";
-  else why = "the attesting signer was rotated out, or the SBT was burned";
+  // bound in the current signer epoch: every cross-check must agree before we say "verified"
+  const d = r.detail;
+  const consistent = r.verified && d.agentIdHeld && d.reverseMatches === true && d.sbtHolderMatches === true;
+  if (consistent) return { status: "verified", reason: "Binding is live: Agent ID held, Human SBT held by the bound owner, signer epoch current." };
+  if (r.verified) return { status: "unavailable", reason: "Contradictory chain reads (isVerifiedHuman=true but registry/SBT/reverse-lookup checks disagree). Failing closed; retry." };
+  let why;
+  if (!d.agentIdHeld) why = "the wallet no longer holds the Agent ID";
+  else why = "the Human SBT is no longer held by the owner it was bound to (or was burned)";
   return { status: "stale", reason: `A binding record exists but isVerifiedHuman is false: ${why}.` };
 }
 
@@ -87,7 +94,10 @@ export async function verifyAgent(input, opts = {}) {
   if (r.found) {
     checks.push({ id: "binder_binding", ok: r.bound, detail: r.bound ? "binder.humanOf(agent) != 0" : "no live binding record" });
     checks.push({ id: "binder_live_verification", ok: r.verified, detail: `binder.isVerifiedHuman(agent) = ${r.verified}` });
-    if (r.bound) checks.push({ id: "binder_reverse_lookup", ok: r.detail.reverseMatches === true, detail: "binder.agentOf(token) points back at the agent" });
+    if (r.bound) {
+      checks.push({ id: "binder_reverse_lookup", ok: r.detail.reverseMatches === true, detail: "binder.agentOf(token) points back at the agent" });
+      checks.push({ id: "sbt_holder_unchanged", ok: r.detail.sbtHolderMatches === true, detail: "Human SBT ownerOf(token) equals the owner recorded at bind time" });
+    }
   }
   if (r.historyError) checks.push({ id: "binder_history", ok: null, detail: `event history unavailable (${r.historyError}); "revoked" cannot be told apart from "never bound"` });
   else if (r.history) checks.push({ id: "binder_history", ok: true, detail: `${r.history.bindCount} Bound / ${r.history.unbindCount} Unbound event(s) for this agent` });
@@ -97,8 +107,9 @@ export async function verifyAgent(input, opts = {}) {
   let status = onChain;
   const reasons = [`Chain says: ${reason}`];
   let trust = onChain === "verified" ? "chain_only" : "none";
+  if (onChain === "unavailable") status = "unavailable";
 
-  if (card?.available) {
+  if (card?.available && onChain !== "unavailable") {
     const problems = compareCardWithChain({
       card, chainStatus: onChain, chainAddress: r.address, binder: cfg.binder, bindingBlock: r.history?.lastBound?.blockNumber ?? null
     });
@@ -112,7 +123,7 @@ export async function verifyAgent(input, opts = {}) {
       checks.push({ id: "xhuman_matches_chain", ok: true, detail: `xHuman JSON state "${card.body.state}" agrees with the chain` });
       if (onChain === "verified") trust = "full";
     }
-  } else if (card) {
+  } else if (card && !card.available) {
     checks.push({ id: "xhuman_matches_chain", ok: null, detail: `xHuman service unavailable (${card.error}); using chain-only verification` });
     if (onChain === "verified") reasons.push("xHuman public JSON was unreachable; verdict rests on direct chain reads only.");
   }

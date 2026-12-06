@@ -23,11 +23,11 @@ export async function fetchCard({ baseUrl, ref, fetchImpl = globalThis.fetch, ti
 }
 
 const EXPECTED_CARD_STATE = Object.freeze({
-  verified: "verified",
-  not_bound: "unbound",
-  revoked: "unbound",
-  stale: "not_verified",
-  agent_id_not_found: "not_found"
+  verified: ["verified"],
+  not_bound: ["unbound"],
+  revoked: ["unbound"],
+  stale: ["not_verified", "unbound"], // signer rotation reads as unbound on chain; Agent ID/SBT loss as not_verified
+  agent_id_not_found: ["not_found"]
 });
 
 /**
@@ -39,7 +39,7 @@ export function compareCardWithChain({ card, chainStatus, chainAddress, binder, 
   const problems = [];
   const want = EXPECTED_CARD_STATE[chainStatus];
   const got = body.state;
-  if (want && got !== want) problems.push(`xHuman JSON state "${got}" but chain says "${chainStatus}" (expected "${want}")`);
+  if (want && !want.includes(got)) problems.push(`xHuman JSON state "${got}" but chain says "${chainStatus}" (expected ${want.map(w => `"${w}"`).join(" or ")})`);
   if (body.verifiedHuman === true && chainStatus !== "verified") problems.push("xHuman JSON claims verifiedHuman=true but the chain does not confirm it");
   if (body.verifiedHuman === false && chainStatus === "verified") problems.push("xHuman JSON says verifiedHuman=false but the chain confirms a valid binding");
   const jsonAddress = body.agent?.address;

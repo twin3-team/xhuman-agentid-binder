@@ -5,8 +5,8 @@ AI agent or dApp does before trusting another agent that presents a Binance Agen
 
 1. **Resolve** the Agent ID (name → wallet via the Agent ID registry, or wallet → name).
 2. **Fetch** xHuman's public card JSON (`https://xhuman.id/agent/<name>.ai.json`, type `xhuman.agent-binding`).
-3. **Re-verify independently on BNB Chain** with read-only calls to `XHumanAgentBinder` v1.1
-   (`humanOf`, `isVerifiedHuman`, `agentOf`, `bindingOf`, `Bound`/`Unbound` events) and the registry (`ownerOfHandle`, `handleOf`, `balanceOf`).
+3. **Re-verify independently on BNB Chain** (all reads pinned to one block) with read-only calls to `XHumanAgentBinder` v1.1
+   (`humanOf`, `isVerifiedHuman`, `agentOf`, `bindingOf`, SBT `ownerOf`, `Bound`/`Unbound` events) and the registry (`ownerOfHandle`, `handleOf`, `balanceOf`).
 4. **Return a structured trust verdict.** The chain is authoritative; xHuman's JSON is only a cross-check.
 5. *(Access control)* a tiny mock service that serves protected data **only** when the verdict is valid.
 
@@ -25,7 +25,7 @@ AI agent or dApp does before trusting another agent that presents a Binance Agen
 
 ```sh
 cd examples/third-party-agent
-npm test                                   # 38 unit tests, mocked RPC + HTTP, no network
+npm test                                   # 44 unit tests, mocked RPC + HTTP, no network
 node src/cli.mjs verify twin3.ai           # LIVE, read-only against BNB Chain mainnet (+ xHuman JSON)
 node src/cli.mjs verify 0xWALLET --json    # machine-readable verdict
 node src/cli.mjs gate twin3.ai             # one-shot access decision; exit 0 granted / 1 denied / 2 unavailable
@@ -65,7 +65,8 @@ The verdict deliberately omits the Human SBT token id and SBT owner address.
 | Live binding, xHuman down / non-conforming response / timeout | `verified` | ✅ | `trust: chain_only` — falls back to chain reads |
 | Agent ID exists, never bound | `not_bound` | ❌ | |
 | Was bound, then `unbind` / `unbindByHuman` / `revoke` | `revoked` | ❌ | needs `Unbound` event history (otherwise reported as `not_bound`, with the history check marked unavailable) |
-| Record exists but `isVerifiedHuman` is false (signer rotated, Agent ID moved, SBT moved/burned) | `stale` | ❌ | |
+| A binding existed but no longer counts: signer rotated (v1.1 epoch void — `humanOf` reads 0 but a `Bound` event exists), Agent ID transferred away, SBT moved/burned | `stale` | ❌ | signer rotation needs event history to be told apart from `not_bound` |
+| Contradictory chain reads (e.g. `isVerifiedHuman` true but SBT-owner/registry checks disagree) | `unavailable` | ❌ | fail closed; retry |
 | Name not registered / wallet holds no Agent ID | `agent_id_not_found` | ❌ | |
 | xHuman JSON contradicts the chain (state, address, binder, chain id, bind block) | `mismatch` | ❌ | fails closed; chain wins. xHuman caches cards ~30 s, so retry once right after a bind/unbind |
 | BNB Chain RPC unreachable | `unavailable` | ❌ | fails closed — xHuman JSON alone is **never** trusted |
@@ -105,5 +106,5 @@ scripts/demo.mjs scripted, recordable demo
   ID wallet (e.g. an EIP-191 signature over a server-issued nonce) — otherwise anyone can claim someone else's name.
 * `isVerifiedHuman` means "linked, with the SBT holder's consent, to a Human SBT issued by xHuman's humanity
   verification" and relies on xHuman's attestation signer (see the repo README, *Security model*). It is a live view, not a guarantee of future status.
-* Without `Unbound` history (RPC refuses `eth_getLogs`), "revoked" cannot be told apart from "never bound"; the verdict is still invalid.
+* Without event history (RPC refuses `eth_getLogs`), "revoked" and "voided by signer rotation" cannot be told apart from "never bound"; the verdict is still invalid.
 * Addresses are echoed as returned by the node (lower-case), not EIP-55 checksummed.

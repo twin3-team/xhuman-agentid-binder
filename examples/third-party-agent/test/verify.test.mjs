@@ -103,3 +103,32 @@ test("history scan adapts when the RPC reports a smaller eth_getLogs range cap",
   assert.equal(v.status, "revoked");
   assert.equal(v.checks.find(c => c.id === "binder_history").ok, true);
 });
+
+test("adaptive log scan never skips ranges: an event deep in a long history is found under a small range cap", async () => {
+  const world = SCENARIOS.find(s => s.id === "revoked-by-human").build();
+  world.logs = [];
+  world.head = 137_684_681 + 250_000;
+  world.logCap = 10_000;
+  const w = world;
+  w.logs.push({ topics: SCENARIOS[0].build().logs[0].topics, blockNumber: "0x" + (137_684_681 + 1_000).toString(16), logIndex: "0x0", transactionHash: "0x" + "cd".repeat(32) });
+  const unbound = SCENARIOS.find(s => s.id === "revoked-by-human").build().logs.find(l => l.topics.length === 4);
+  w.logs.push({ ...unbound, blockNumber: "0x" + (137_684_681 + 180_000).toString(16) });
+  const v = await verifyAgent("alice", fastOptions(w));
+  assert.equal(v.status, "revoked");
+  assert.match(v.reasons[0], /Unbound event at block 137864681/);
+});
+
+test("pins every eth_call to the same block", async () => {
+  const world = SCENARIOS[0].build();
+  const seen = new Set();
+  const base = (await import("../sim/mock-world.mjs")).createMockFetch(world);
+  const v = await verifyAgent("alice", fastOptions(world, { fetchImpl: async (u, init) => {
+    const req = init?.body ? JSON.parse(init.body) : null;
+    if (req?.method === "eth_call") seen.add(req.params[1]);
+    return base(u, init);
+  } }));
+  assert.equal(v.status, "verified");
+  assert.equal(seen.size, 1);
+  assert.notEqual([...seen][0], "latest");
+  assert.equal(v.chain.blockNumber, parseInt([...seen][0], 16));
+});

@@ -18,7 +18,9 @@ export function parseAgentRef(input) {
 }
 
 export function createChainReader({ rpc, binder, registry, humanSbt, deployBlock, logChunk = 40000 }) {
-  const ethCall = async (to, data) => rpc.call("eth_call", [{ to, data }, "latest"]);
+  // All reads of one verification are pinned to one block (set by read()) so they cannot contradict each other.
+  let pin = "latest";
+  const ethCall = async (to, data) => rpc.call("eth_call", [{ to, data }, pin]);
   // A reverting view is "no answer" (null), never a thrown failure; availability errors still propagate.
   const safe = async (fn) => {
     try { return await fn(); } catch (err) { if (err instanceof RpcRevert) return null; throw err; }
@@ -39,39 +41,34 @@ export function createChainReader({ rpc, binder, registry, humanSbt, deployBlock
     return { holds: balance !== null && balance > 0n, handle: handle || null };
   }
 
-  // Public RPCs cap eth_getLogs ranges (and the cap differs per endpoint/query). Start with `logChunk`, and if an
-  // endpoint reports a smaller range limit, shrink and retry. Chunks run a few at a time.
+  // Public RPCs cap eth_getLogs ranges (and the cap differs per endpoint/query). Work through an explicit queue of
+  // [from, to] intervals; when an endpoint rejects an interval as too large, split exactly that interval into smaller
+  // ones (coverage is never skipped). Intervals run a few at a time.
   async function getLogsChunked(topics, from, to) {
-    let chunk = logChunk;
-    const pending = [];
-    for (let start = from; start <= to; start += chunk) pending.push(start);
+    const queue = [];
+    for (let start = from; start <= to; start += logChunk) queue.push([start, Math.min(start + logChunk - 1, to)]);
     const logs = [];
-    const fetchRange = async (start) => {
-      for (let attempt = 0; attempt < 8; attempt++) {
-        const end = Math.min(start + chunk - 1, to);
-        try {
-          return await rpc.call("eth_getLogs", [{ address: binder, topics, fromBlock: "0x" + start.toString(16), toBlock: "0x" + end.toString(16) }]);
-        } catch (err) {
+    const query = ([a, b]) => rpc.call("eth_getLogs", [{ address: binder, topics, fromBlock: "0x" + a.toString(16), toBlock: "0x" + b.toString(16) }]);
+    while (queue.length) {
+      const batch = queue.splice(0, 4);
+      const results = await Promise.all(batch.map(async (interval) => {
+        try { return { logs: await query(interval) }; }
+        catch (err) {
+          const size = interval[1] - interval[0] + 1;
           const m = /range[^0-9]*(\d+)/i.exec(err.message) ?? /(\d+)[^0-9]*block range/i.exec(err.message);
-          if (!m || chunk <= 1000) throw err;
-          const limit = Number(m[1]);
-          const next = Math.max(1000, limit > 0 && limit < chunk ? limit : Math.floor(chunk / 2));
-          if (next >= chunk) throw err;
-          chunk = next;
-          if (end - start + 1 <= chunk) continue;
-          // range still too large for the new chunk: split it
-          const parts = [];
-          for (let s2 = start; s2 <= end; s2 += chunk) parts.push(s2);
-          const out = [];
-          for (const s2 of parts) out.push(...await fetchRange(s2));
-          return out;
+          if (!m || size <= 1000) throw err;
+          const reported = Number(m[1]);
+          const next = reported >= 1000 && reported < size ? reported : Math.floor(size / 2);
+          if (next >= size) throw err;
+          return { split: interval, next };
         }
+      }));
+      const retry = [];
+      for (const r of results) {
+        if (r.logs) { logs.push(...r.logs); continue; }
+        for (let start = r.split[0]; start <= r.split[1]; start += r.next) retry.push([start, Math.min(start + r.next - 1, r.split[1])]);
       }
-      throw new Error("eth_getLogs failed after retries");
-    };
-    for (let i = 0; i < pending.length; i += 4) {
-      const batch = await Promise.all(pending.slice(i, i + 4).map(fetchRange));
-      for (const part of batch) logs.push(...part);
+      queue.unshift(...retry);
     }
     return logs;
   }
@@ -101,7 +98,9 @@ export function createChainReader({ rpc, binder, registry, humanSbt, deployBlock
    * Throws RpcUnavailable if chain data cannot be read (caller must fail closed).
    */
   async function read(ref, { withHistory = true } = {}) {
-    const head = await headBlock();
+    // Pin to head-1: lagging load-balanced nodes may not have the very latest block yet.
+    const head = Math.max(deployBlock, (await headBlock()) - 1);
+    pin = "0x" + head.toString(16);
     let address;
     let handle = null;
     if (ref.kind === "handle") {

@@ -67,3 +67,14 @@ test("cli arg parsing", () => {
   assert.deepEqual(a._, ["verify", "alice"]);
   assert.deepEqual(optionsFrom(a.flags), { rpcUrls: ["https://a", "https://b"], useXhuman: false });
 });
+
+test("gate fails closed (503) on contradictory chain reads and denies stale bindings", async () => {
+  await withServer("inconsistent-chain-reads", undefined, async (url, sc) => {
+    assert.equal((await fetch(`${url}/premium-data?agent=${sc.input}`)).status, 503);
+  });
+  for (const id of ["stale-agent-id-lost", "stale-sbt-moved"]) {
+    await withServer(id, undefined, async (url, sc) => {
+      assert.equal((await fetch(`${url}/premium-data?agent=${sc.input}`)).status, 403);
+    });
+  }
+});

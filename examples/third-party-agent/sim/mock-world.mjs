@@ -48,7 +48,7 @@ function ethCall(world, { to, data }) {
   if (is(DEFAULTS.binder, SEL.isVerifiedHuman)) { const e = byAddress(world, arg0); return "0x" + uint(e?.[1].verified ? 1 : 0); }
   if (is(DEFAULTS.binder, SEL.agentOf)) { const t = BigInt(arg0); const e = Object.values(world.agents).find(v => v.token === t && t !== 0n); return "0x" + addr(e?.address ?? ZERO_ADDRESS); }
   if (is(DEFAULTS.binder, SEL.bindingOf)) { const e = byAddress(world, arg0)?.[1]; return "0x" + uint(e?.token ?? 0) + addr(e?.sbtOwner ?? ZERO_ADDRESS) + uint(e?.boundAt ?? 0); }
-  if (is(DEFAULTS.humanSbt, SEL.ownerOf)) { const t = BigInt(arg0); const e = Object.values(world.agents).find(v => v.token === t && t !== 0n); return "0x" + addr(e?.sbtOwner ?? ZERO_ADDRESS); }
+  if (is(DEFAULTS.humanSbt, SEL.ownerOf)) { const t = BigInt(arg0); const e = Object.values(world.agents).find(v => v.token === t && t !== 0n); return "0x" + addr(e ? (e.sbtNow ?? e.sbtOwner) : ZERO_ADDRESS); }
   throw Object.assign(new Error("execution reverted"), { code: 3 });
 }
 

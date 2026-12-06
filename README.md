@@ -89,7 +89,7 @@ node --test test/binder-stats.test.mjs                                 # decoder
 `binder-stats.json` lists every `Bound` / `Unbound` transaction (hash, block, time), the unique interacting addresses,
 each address's Agent ID registry check (`balanceOf > 0`, and its handle), active bindings, and the gap to the
 30-address Innovation Award threshold. An address counts once, only if it sent a successful bind/unbind transaction
-itself (msg.sender of `bind()` / `unbind()`) and holds an Agent ID; deployer and every past or present owner/signer
+itself (msg.sender of `bind()`; the contract already enforces `balanceOf > 0` there) and holds an Agent ID; deployer and every past or present owner/signer
 are excluded. State reads are pinned to one evaluation block.
 
 ## Develop

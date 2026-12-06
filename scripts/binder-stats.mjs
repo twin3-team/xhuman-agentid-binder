@@ -9,11 +9,11 @@
 //    participating contract(s) during the Submission Period."
 //   Submission Period: 2026-11-18 08:00 UTC .. 2026-12-09 08:00 UTC.
 //   "interacting addresses must be addresses that hold an Agent ID" (balanceOf(address) > 0 on the registry).
-// Counting policy used here (conservative): an address counts once iff it is the msg.sender of a successful binder call
-// (Bound.agent = bind() caller; Unbound with agent == by == tx sender = unbind() caller), is not the deployer or any
-// past/present owner or signer (replayed from OwnershipTransferred / SignerChanged), and holds an Agent ID
-// (balanceOf > 0) at one of its interaction blocks (when the RPC serves historical state) and at the evaluation block.
-// All state reads are pinned to the evaluation block = min(latest, end of Submission Period), not to a moving "latest".
+// Counting policy used here (conservative): an address counts once iff it is the msg.sender of a successful bind()
+// (Bound.agent; bind() reverts NoAgentId unless balanceOf > 0, so holding an Agent ID at the interaction is enforced by
+// the contract), is not the deployer or any past/present owner or signer (replayed from OwnershipTransferred /
+// SignerChanged), and still holds an Agent ID at the state block. State reads are pinned to the evaluation block =
+// min(latest, end of Submission Period) when the RPC is an archive node; otherwise latest (flagged in the report).
 import { writeFileSync } from "node:fs";
 
 const arg = (name, dflt) => { const i = process.argv.indexOf(name); return i < 0 ? dflt : (process.argv[i + 1] ?? true); };
@@ -21,7 +21,6 @@ const RPC = arg("--rpc", process.env.BSC_RPC_URL || "https://bsc-rpc.publicnode.
 const OUT = arg("--out", "");
 const THRESHOLD = Number(arg("--threshold", 30));
 const CROSSCHECK = process.argv.includes("--crosscheck");
-const ALLOW_LATEST = process.argv.includes("--allow-latest");
 
 const BINDER = "0x041ee45770f954419cd1040598ebb64a0a777fb0";
 const REGISTRY = "0x60b9262456de011f7d15a54cdd8c48baaa8b022f";
@@ -131,33 +130,30 @@ async function main() {
   }
   const bound = events.filter(e => e.event === "Bound"), unbound = events.filter(e => e.event === "Unbound");
 
-  // Interacting addresses = msg.sender of successful bind() / unbind() calls.
+  // Interacting addresses = msg.sender of successful bind() calls (Bound.agent). Every unbind() caller must have bound first
+  // (unbind reverts NotBound otherwise), so Bound covers all self-service interactions. bind() itself reverts NoAgentId
+  // unless balanceOf(agent) > 0 at that block, so holding an Agent ID at the interaction is proven by the contract.
   const sender = new Map();
   for (const e of events) {
-    const who = e.event === "Bound" ? e.agent : (e.event === "Unbound" && e.by === e.agent && e.txFrom === e.agent ? e.agent : null);
-    if (!who) continue;
-    const s = sender.get(who) ?? { address: who, txHashes: new Set(), blocks: new Set() };
-    s.txHashes.add(e.txHash); s.blocks.add(e.blockNumber); sender.set(who, s);
+    if (e.event !== "Bound") continue;
+    const s = sender.get(e.agent) ?? { address: e.agent, txHashes: new Set() };
+    s.txHashes.add(e.txHash); sender.set(e.agent, s);
   }
   const addresses = [];
-  // Historical state is required so eligibility is judged at the evaluation block, not at a moving "latest".
+  // State reads: pinned to the evaluation block when the RPC serves historical state; otherwise they use the latest block
+  // and the report says so (historicalStateAvailable=false). Use --rpc with an archive node for pinned reads.
   let archive = true;
-  try { await call(REGISTRY, SEL.balanceOf + pad("0x" + "0".repeat(40)), evalTag); } catch { archive = false; }
-  if (!archive && !ALLOW_LATEST) throw new Error("RPC cannot serve historical state; use an archive RPC (--rpc) or pass --allow-latest (results then flagged historicalStateAvailable=false)");
+  try { await call(REGISTRY, SEL.balanceOf + pad("0x" + "0".repeat(39) + "1"), evalTag); } catch { archive = false; }
   const stateTag = archive ? evalTag : "latest";
   for (const s of sender.values()) {
-    const bal = async block => BigInt(await call(REGISTRY, SEL.balanceOf + pad(s.address), block));
-    const balEval = await bal(stateTag);
-    let holdsAtAnyTx = null; // null = not checked (only with --allow-latest)
-    if (archive) { holdsAtAnyTx = false; for (const b of s.blocks) if ((await bal(hex(b))) > 0n) holdsAtAnyTx = true; }
+    const balState = BigInt(await call(REGISTRY, SEL.balanceOf + pad(s.address), stateTag));
     let handle = ""; try { handle = decodeString(await call(REGISTRY, SEL.handleOf + pad(s.address), stateTag), 0); } catch { /* none */ }
     const isInfra = infra.has(s.address);
-    const holds = balEval > 0n && holdsAtAnyTx !== false;
     const humanOf = BigInt(await call(BINDER, SEL.humanOf + pad(s.address), stateTag));
     const verified = BigInt(await call(BINDER, SEL.isVerifiedHuman + pad(s.address), stateTag)) === 1n;
-    addresses.push({ address: s.address, agentIdBalanceAtStateBlock: String(balEval), holdsAgentIdAtAnInteractionBlock: holdsAtAnyTx,
+    addresses.push({ address: s.address, agentIdBalanceAtStateBlock: String(balState), holdsAgentIdAtBind: true /* enforced by bind() */,
       agentIdHandle: handle || null, isInfrastructureAddress: isInfra, txHashes: [...s.txHashes], activeBindingTokenId: humanOf === 0n ? null : String(humanOf), isVerifiedHumanAtStateBlock: verified,
-      countsTowardThreshold: holds && !isInfra });
+      countsTowardThreshold: balState > 0n && !isInfra });
   }
   const valid = addresses.filter(a => a.countsTowardThreshold);
 

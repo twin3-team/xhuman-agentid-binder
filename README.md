@@ -161,7 +161,7 @@ Last run 2026-12-06 (Asia/Taipei) on commit `b342079` plus the example PRs:
 | `forge test` — `test/XHumanAgentBinder.t.sol` | **60 passed**, 0 failed |
 | `forge test --match-contract ForkTest` (BSC mainnet fork, read-only, real registry + real Human SBT) | **5 passed**, 0 failed |
 | `forge coverage` — `src/XHumanAgentBinder.sol` | 100% lines (87/87), 100% statements (116/116), 100% branches (30/30), 100% functions (17/17) |
-| `examples/third-party-agent` — `npm test` (mocked RPC/HTTP) | **38 passed**, 0 failed |
+| `examples/third-party-agent` — `npm test` (mocked RPC/HTTP) | **44 passed**, 0 failed |
 
 CI runs all of the above on every push (`.github/workflows/ci.yml`).
 

@@ -15,7 +15,7 @@ Python 3.10+, no third-party packages. `curl` is used for the Etherscan keyless 
 python3 evidence/human-sbt/snapshot_human_sbt.py --out evidence/human-sbt/snapshot.json
 ```
 
-Useful flags: `--skip-logs` (state + `ownerOf` enumeration only), `--skip-enum` (state + Transfer logs only), `--block N` (pin a block; public RPCs often lack historical state, in which case the script retargets to `latest`).
+Useful flags: `--skip-logs` (state + `ownerOf` enumeration only), `--skip-enum` (state + Transfer logs only), `--block N` (read state at that exact block; if the RPC has no historical state for it, the script exits instead of silently switching to `latest`). Without `--block`, the script takes the current head and reads that numeric block, retrying a newer head if needed. It never records one block number while reading `latest`.
 
 Do not publish the work-dir files under `/tmp` (progress files only). The script never writes a holder list next to the snapshot.
 

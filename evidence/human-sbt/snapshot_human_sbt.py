@@ -636,28 +636,46 @@ def main() -> int:
         msg = str(exc).lower()
         return any(s in msg for s in ("missing trie node", "header not found", "missing historical", "unknown block"))
 
-    try:
-        probe = eth_call(urls, SEL_TOTAL_SUPPLY, block_tag)
+    def _state_readable(tag: str) -> None:
+        probe = eth_call(urls, SEL_TOTAL_SUPPLY, tag)
         if not probe or probe == "0x":
             raise RuntimeError("empty totalSupply")
+
+    snapshot_consistency = "pinned_block"
+    try:
+        _state_readable(block_tag)
         eip(f"state readable at block {bn}")
-        snapshot_consistency = "pinned_block"
     except Exception as exc:
-        if args.block and not _is_missing_state(exc):
-            raise
         if args.block:
             raise SystemExit(
                 f"Refusing to snapshot: block {bn} state is unavailable on the configured RPCs ({exc}). "
-                "Public BSC nodes often have no historical trie. Omit --block to snapshot at a live head."
+                "Public BSC nodes often have no historical trie. Omit --block to try a live head, "
+                "still read at a numeric block tag (never mixed with 'latest')."
             ) from exc
-        eip(f"block {bn} state unavailable ({exc}); taking a fresh head and reading it as latest")
-        bn = int(rpc_call(urls, "eth_blockNumber", []), 16)
-        blk = rpc_call(urls, "eth_getBlockByNumber", [hex(bn), False])
-        block_hash = blk["hash"]
-        ts = int(blk["timestamp"], 16)
-        block_tag = "latest"
-        snapshot_consistency = "live_head_latest_tag"
-        eip(f"fresh head {bn} {fmt_ts(ts)['taipei']}")
+        if not _is_missing_state(exc):
+            raise
+        last = exc
+        for attempt in range(5):
+            bn = int(rpc_call(urls, "eth_blockNumber", []), 16)
+            blk = rpc_call(urls, "eth_getBlockByNumber", [hex(bn), False])
+            block_hash = blk["hash"]
+            ts = int(blk["timestamp"], 16)
+            block_tag = hex(bn)
+            try:
+                _state_readable(block_tag)
+                snapshot_consistency = "pinned_block"
+                eip(f"retried live head {bn} {fmt_ts(ts)['taipei']}; state read at {block_tag}")
+                last = None
+                break
+            except Exception as exc2:
+                last = exc2
+                eip(f"live head {bn} not readable ({exc2}); retrying")
+                time.sleep(0.4 * (attempt + 1))
+        if last is not None:
+            raise SystemExit(
+                f"Refusing to snapshot: could not read a numeric head block (last error: {last}). "
+                "Will not fall back to an unpinned 'latest' tag."
+            ) from last
 
     # Latest-state views at pinned block
     total_supply = int(eth_call(urls, SEL_TOTAL_SUPPLY, block_tag), 16)
@@ -673,6 +691,34 @@ def main() -> int:
     current_slot = rpc_call(urls, "eth_getStorageAt", [PROXY, SLOT_CURRENT_TOKEN_ID, block_tag])
     current_token_id = int(current_slot, 16)
     minted_from_counter = current_token_id - 1
+
+    # Confirm layout vs live getters, and ERC interface bits (do not hard-code un-checked claims).
+    slot1 = rpc_call(urls, "eth_getStorageAt", [PROXY, "0x" + "0" * 63 + "1", block_tag])
+    slot17 = rpc_call(urls, "eth_getStorageAt", [PROXY, "0x" + "0" * 62 + "11", block_tag])
+    slot1_addr = "0x" + slot1[-40:]
+    slot17_addr = "0x" + slot17[-40:]
+    KNOWN_AGENT_SBT = "0x222b0b85fbdd1c4ea0ff34d46051e7a4e6eb5d7b"
+    layout_slot1_matches_cosigner = bool(cosigner) and slot1_addr.lower() == cosigner.lower()
+    layout_slot17_matches_agent_sbt = slot17_addr.lower() == KNOWN_AGENT_SBT
+    layout_confirmed_v6 = (
+        impl.lower() == IMPL_V6.lower()
+        and layout_slot1_matches_cosigner
+        and layout_slot17_matches_agent_sbt
+    )
+    IFACES = {
+        "ERC-165": "01ffc9a7",
+        "ERC-721": "80ac58cd",
+        "ERC-721Enumerable": "780e9d63",
+        "ERC-721Metadata": "5b5e139f",
+        "ERC-5192": "b45a3c0e",
+    }
+    interfaces_checked = {}
+    for iname, iid in IFACES.items():
+        try:
+            raw = eth_call(urls, "0x01ffc9a7" + iid + "0" * 56, block_tag)
+            interfaces_checked[iname] = int(raw, 16) == 1
+        except Exception:
+            interfaces_checked[iname] = None
     eip(
         f"name={name} symbol={symbol} totalSupply={total_supply} "
         f"_currentTokenId={current_token_id} minted_from_counter={minted_from_counter}"
@@ -772,13 +818,26 @@ def main() -> int:
             "symbol": symbol,
             "owner": owner,
             "cosigner": cosigner,
-            "interfaces": ["ERC-165", "ERC-721", "ERC-721Enumerable", "ERC-721Metadata", "ERC-5192"],
+            "interfaces_checked": interfaces_checked,
+            "storage_layout_check": {
+                "slot0_uint": current_token_id,
+                "slot1_address": slot1_addr,
+                "slot17_address": slot17_addr,
+                "slot1_matches_getCosigner": layout_slot1_matches_cosigner,
+                "slot17_matches_known_agent_sbt": layout_slot17_matches_agent_sbt,
+                "v6_layout_confirmed": layout_confirmed_v6,
+            },
             "semantics": {
-                "token_standard": "ERC-721 enumerable, soulbound (ERC-5192 locked() is always true; transfers revert NonTransferable)",
-                "mint": "mintFor(to, matrix) onlyCosigner; one token per address; token ids are sequential from 1 via _currentTokenId",
-                "burn": "owner self-burn only; _hasBurned prevents remint to the same address (current V6). There is no SBT-level revoke; revoke* functions affect agent-NFT permissions, not the Human SBT itself.",
-                "currently_valid_definition": "ERC-721 totalSupply() = minted minus burned (no peer-to-peer transfers in current code)",
-                "layout": "_currentTokenId is storage slot 0 of the proxy (next id). Confirmed because slot 1 is the live cosigner and slot 17 is the Agent SBT contract.",
+                "source": "Twin3V6 verified source, applied only when implementation matches 0x50c9…5dee and slot 1/17 checks pass; not an independent audit of off-chain humanity verification.",
+                "token_standard": "ERC-721 enumerable; ERC-5192 reported only if supportsInterface(0xb45a3c0e) is true in interfaces_checked",
+                "mint": "V6 mintFor(to, matrix) onlyCosigner; one token per address; token ids sequential from 1 via _currentTokenId",
+                "burn": "V6 owner self-burn only; no SBT-level revoke",
+                "currently_valid_definition": "ERC-721 totalSupply() = currently existing tokens",
+                "layout": (
+                    "_currentTokenId is storage slot 0 (next id). Slot 1 matches getCosigner() and slot 17 matches the known Agent SBT."
+                    if layout_confirmed_v6
+                    else "V6 slot-0 interpretation was not confirmed (implementation or slot 1/17 mismatch). Slot 0 is still reported as a raw uint, but minted-from-counter is not treated as authoritative."
+                ),
             },
         },
         "snapshot": {
@@ -801,9 +860,11 @@ def main() -> int:
             "rpc_cross_checked": bool(creation and creation.get("rpc_cross_checked")),
         },
         "counts": {
-            "total_ever_minted_sbt": minted_from_counter,
+            "total_ever_minted_sbt": minted_from_counter if layout_confirmed_v6 else None,
             "currently_valid_sbt": valid,
-            "burned_or_unminted_gap_sbt": burned_from_counter,
+            "burned_or_unminted_gap_sbt": (minted_from_counter - valid) if layout_confirmed_v6 else None,
+            "minted_from_slot0_raw": minted_from_counter,
+            "minted_from_slot0_authoritative": layout_confirmed_v6,
             "unique_holder_addresses": (enum_result or {}).get("unique_holder_addresses"),
             "verifiable_unique_verified_humans": None,
         },
@@ -831,14 +892,28 @@ def main() -> int:
         },
         "method": {
             "read_only": True,
-            "pinned_block_state": "eth_call / eth_getStorageAt at the snapshot block for totalSupply, metadata, slot 0, and ownerOf enumeration",
+            "pinned_block_state": (
+                "eth_call / eth_getStorageAt / ownerOf enumeration all used the numeric snapshot block tag; 'latest' was never used as a mix-in"
+                if snapshot_consistency == "pinned_block"
+                else "snapshot is not an exact-block pin"
+            ),
             "logs": "chunked getLogs of Transfer from the proxy creation block to the snapshot block via Etherscan keyless MCP, splitting any 100-result cap window",
             "public_rpc_limitation": "Official BSC dataseeds disable eth_getLogs; publicnode serves only ~7.87 million recent blocks of logs (archive token required beyond that). Full-history logs therefore use the explorer MCP, not a public RPC.",
             "privacy": "The public snapshot contains aggregate counts and a SHA-256 commitment over the sorted holder set. It does not contain holder addresses, token-to-owner maps, or personal data.",
             "bscscan_token_holder_count": "BscScan token-holder HTML and the tokenholdercount API were not available without a paid explorer key from this environment (site 403; V1 API redirected to Etherscan V2). Unique holders are taken from the complete ownerOf enumeration and, when the log scan finishes, cross-checked against reconstructed log state.",
         },
         "phrase_guidance": {
-            "exact_snapshot": f"At block {bn} ({fmt_ts(ts)['taipei']} Asia/Taipei), the contract had {minted_from_counter:,} Human SBTs ever minted and {valid:,} currently valid, by totalSupply and _currentTokenId.",
+            "exact_snapshot": (
+                f"At block {bn} ({fmt_ts(ts)['taipei']} Asia/Taipei), the contract had "
+                f"{minted_from_counter:,} Human SBTs ever minted and {valid:,} currently valid, "
+                f"by totalSupply and _currentTokenId."
+                if snapshot_consistency == "pinned_block" and layout_confirmed_v6
+                else (
+                    f"Observation at head block {bn} ({fmt_ts(ts)['taipei']} Asia/Taipei): "
+                    f"currently valid (totalSupply) = {valid:,}."
+                    + ("" if layout_confirmed_v6 else " Minted-from-slot-0 is not authoritative because the V6 layout was not confirmed.")
+                )
+            ),
             "supported_140000_wording": (
                 (
                     "「14 萬個數位身份已發行」is supported only as a conservative, rounded-down description of issued Human SBT credentials "
@@ -847,7 +922,7 @@ def main() -> int:
                     "Preferred exact phrase: 「截至 %s（台北時間），Human SBT 累計鑄造 %s 枚，目前有效 %s 枚」。"
                     % (fmt_ts(ts)["taipei"], f"{minted_from_counter:,}", f"{valid:,}")
                 )
-                if minted_from_counter >= 140_000
+                if layout_confirmed_v6 and minted_from_counter >= 140_000
                 else (
                     f"Do not use「14 萬」wording at this snapshot: ever-minted is {minted_from_counter:,}, which is below 140,000."
                 )

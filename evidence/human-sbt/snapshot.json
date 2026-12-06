@@ -14,19 +14,28 @@
     "symbol": "Twin3",
     "owner": "0x81714a558a9a53643e9d30154f0b54c61cb50123",
     "cosigner": "0x8549d77a86848b3ad152c564bb5c6dd6b3eb2345",
-    "interfaces": [
-      "ERC-165",
-      "ERC-721",
-      "ERC-721Enumerable",
-      "ERC-721Metadata",
-      "ERC-5192"
-    ],
     "semantics": {
-      "token_standard": "ERC-721 enumerable, soulbound (ERC-5192 locked() is always true; transfers revert NonTransferable)",
-      "mint": "mintFor(to, matrix) onlyCosigner; one token per address; token ids are sequential from 1 via _currentTokenId",
-      "burn": "owner self-burn only; _hasBurned prevents remint to the same address (current V6). There is no SBT-level revoke; revoke* functions affect agent-NFT permissions, not the Human SBT itself.",
-      "currently_valid_definition": "ERC-721 totalSupply() = minted minus burned (no peer-to-peer transfers in current code)",
-      "layout": "_currentTokenId is storage slot 0 of the proxy (next id). Confirmed because slot 1 is the live cosigner and slot 17 is the Agent SBT contract."
+      "source": "Twin3V6 verified source, applied only when implementation matches 0x50c9…5dee and slot 1/17 checks pass; not an independent audit of off-chain humanity verification.",
+      "token_standard": "ERC-721 enumerable; ERC-5192 reported only if supportsInterface(0xb45a3c0e) is true in interfaces_checked",
+      "mint": "V6 mintFor(to, matrix) onlyCosigner; one token per address; token ids sequential from 1 via _currentTokenId",
+      "burn": "V6 owner self-burn only; no SBT-level revoke",
+      "currently_valid_definition": "ERC-721 totalSupply() = currently existing tokens",
+      "layout": "_currentTokenId is storage slot 0 (next id). Slot 1 matches getCosigner() and slot 17 matches the known Agent SBT."
+    },
+    "interfaces_checked": {
+      "ERC-165": true,
+      "ERC-721": true,
+      "ERC-721Enumerable": true,
+      "ERC-721Metadata": true,
+      "ERC-5192": true
+    },
+    "storage_layout_check": {
+      "slot0_uint": 143912,
+      "slot1_address": "0x8549d77a86848b3ad152c564bb5c6dd6b3eb2345",
+      "slot17_address": "0x222b0b85fbdd1c4ea0ff34d46051e7a4e6eb5d7b",
+      "slot1_matches_getCosigner": true,
+      "slot17_matches_known_agent_sbt": true,
+      "v6_layout_confirmed": true
     }
   },
   "snapshot": {
@@ -57,7 +66,9 @@
     "currently_valid_sbt": 143911,
     "burned_or_unminted_gap_sbt": 0,
     "unique_holder_addresses": 143911,
-    "verifiable_unique_verified_humans": null
+    "verifiable_unique_verified_humans": null,
+    "minted_from_slot0_raw": 143911,
+    "minted_from_slot0_authoritative": true
   },
   "cross_checks": {
     "totalSupply": 143911,
@@ -130,7 +141,7 @@
   },
   "method": {
     "read_only": true,
-    "pinned_block_state": "eth_call / eth_getStorageAt at the snapshot block for totalSupply, metadata, slot 0, and ownerOf enumeration",
+    "pinned_block_state": "eth_call / eth_getStorageAt / ownerOf enumeration all used the numeric snapshot block tag; 'latest' was never used as a mix-in",
     "logs": "chunked getLogs of Transfer from the proxy creation block to the snapshot block via Etherscan keyless MCP, splitting any 100-result cap window",
     "public_rpc_limitation": "Official BSC dataseeds disable eth_getLogs; publicnode serves only ~7.87 million recent blocks of logs (archive token required beyond that). Full-history logs therefore use the explorer MCP, not a public RPC.",
     "privacy": "The public snapshot contains aggregate counts and a SHA-256 commitment over the sorted holder set. It does not contain holder addresses, token-to-owner maps, or personal data.",
@@ -138,10 +149,10 @@
   },
   "phrase_guidance": {
     "exact_snapshot": "At block 137777265 (2026-12-06T22:15:58+08:00 Asia/Taipei), the contract had 143,911 Human SBTs ever minted and 143,911 currently valid, by totalSupply and _currentTokenId.",
-    "supported_140000_wording": "\u300c14 \u842c\u500b\u6578\u4f4d\u8eab\u4efd\u5df2\u767c\u884c\u300dis supported only as a conservative, rounded-down description of issued Human SBT credentials (exact ever-minted and currently-valid count at this snapshot: 143,911). Do not say exactly 140,000. Do not say 14 \u842c unique verified humans or unique people. Preferred exact phrase: \u300c\u622a\u81f3 2026-12-06T22:15:58+08:00\uff08\u53f0\u5317\u6642\u9593\uff09\uff0cHuman SBT \u7d2f\u8a08\u9444\u9020 143,911 \u679a\uff0c\u76ee\u524d\u6709\u6548 143,911 \u679a\u300d\u3002",
+    "supported_140000_wording": "「14 萬個數位身份已發行」is supported only as a conservative, rounded-down description of issued Human SBT credentials (exact ever-minted and currently-valid count at this snapshot: 143,911). Do not say exactly 140,000. Do not say 14 萬 unique verified humans or unique people. Preferred exact phrase: 「截至 2026-12-06T22:15:58+08:00（台北時間），Human SBT 累計鑄造 143,911 枚，目前有效 143,911 枚」。",
     "not_supported": [
       "exactly 140,000 SBTs or identities",
-      "140,000 unique verified humans / unique people / 14 \u842c\u500b\u5df2\u9a57\u8b49\u771f\u4eba",
+      "140,000 unique verified humans / unique people / 14 萬個已驗證真人",
       "equating holder addresses with unique natural persons"
     ]
   }

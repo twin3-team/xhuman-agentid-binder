@@ -19,10 +19,13 @@ interface IHumanSbt {
 /// @title XHumanAgentBinder
 /// @notice Links a Binance Agent ID wallet (name.ai) to one xHuman-verified human (Twin3 Human SBT).
 ///         Other dApps can gate access with `isVerifiedHuman(agent)`: "this Agent ID is backed by a verified human".
-/// @dev Non-upgradeable. The only privileged role is `owner`, which can rotate the attestation `signer`.
-///      The signer (an xHuman backend key) attests that the SBT holder consented to the link. The agent
-///      wallet itself must send the bind transaction, so it proves control of the Agent ID.
+/// @dev Non-upgradeable. The only privileged role is `owner`, which can rotate the attestation `signer`
+///      (ownership cannot be renounced). The signer (an xHuman backend key) attests that the SBT holder consented
+///      to the link. The agent wallet itself must send the bind transaction, so it proves control of the Agent ID.
 ///      One agent <-> one SBT tokenId. tokenId 0 is never valid.
+///      v1.1: every binding records the `signerEpoch` it was attested under. `setSigner` advances the epoch, so
+///      rotating a (possibly compromised) signer retires ALL bindings made under the old signer at once: they read
+///      as unbound and their slots can be re-bound. The SBT holder can also end a binding (`unbindByHuman`).
 contract XHumanAgentBinder is EIP712, Ownable2Step {
     // ---- immutables ----
     IAgentIdRegistry public immutable AGENT_ID_REGISTRY;
@@ -35,21 +38,25 @@ contract XHumanAgentBinder is EIP712, Ownable2Step {
     // ---- state ----
     address public signer;
 
+    /// @notice Incremented by every `setSigner`; bindings from an older epoch are void.
+    uint64 public signerEpoch;
+
     struct Binding {
         uint256 tokenId; // 0 = not bound
         address sbtOwner; // SBT holder at bind time (used to detect burn / re-mint)
         uint64 boundAt;
+        uint64 epoch; // signerEpoch the attestation was checked under
     }
 
     mapping(address agent => Binding) private _bindings;
-    mapping(uint256 tokenId => address agent) public agentOf;
+    mapping(uint256 tokenId => address agent) private _agentOf;
     mapping(address agent => uint256) public nonces;
 
     // ---- events ----
     event Bound(address indexed agent, uint256 indexed tokenId, address sbtOwner, string handle);
     event Unbound(address indexed agent, uint256 indexed tokenId, address indexed by);
     event NonceInvalidated(address indexed agent, uint256 newNonce);
-    event SignerChanged(address indexed oldSigner, address indexed newSigner);
+    event SignerChanged(address indexed oldSigner, address indexed newSigner, uint64 newEpoch);
 
     // ---- errors ----
     error NoAgentId();
@@ -62,6 +69,8 @@ contract XHumanAgentBinder is EIP712, Ownable2Step {
     error SbtOwnerMismatch();
     error NotAuthorized();
     error ZeroAddress();
+    error RenounceDisabled();
+    error SameSigner();
 
     constructor(address registry, address sbt, address initialSigner, address initialOwner)
         EIP712("XHumanAgentBinder", "1")
@@ -71,7 +80,7 @@ contract XHumanAgentBinder is EIP712, Ownable2Step {
         AGENT_ID_REGISTRY = IAgentIdRegistry(registry);
         HUMAN_SBT = IHumanSbt(sbt);
         signer = initialSigner;
-        emit SignerChanged(address(0), initialSigner);
+        emit SignerChanged(address(0), initialSigner, 0);
     }
 
     // ------------------------------------------------------------------
@@ -84,8 +93,9 @@ contract XHumanAgentBinder is EIP712, Ownable2Step {
         if (block.timestamp > deadline) revert Expired();
         if (AGENT_ID_REGISTRY.balanceOf(agent) == 0) revert NoAgentId();
         if (tokenId == 0) revert InvalidToken();
-        if (_bindings[agent].tokenId != 0) revert AlreadyBound();
-        if (agentOf[tokenId] != address(0)) revert TokenAlreadyBound();
+        if (_isLive(agent)) revert AlreadyBound();
+        address prevAgent = _agentOf[tokenId];
+        if (prevAgent != address(0) && _isLive(prevAgent)) revert TokenAlreadyBound();
 
         address sbtOwner = _sbtOwner(tokenId);
         if (sbtOwner == address(0)) revert InvalidToken();
@@ -95,14 +105,30 @@ contract XHumanAgentBinder is EIP712, Ownable2Step {
             _hashTypedDataV4(keccak256(abi.encode(BIND_TYPEHASH, agent, tokenId, sbtOwner, nonce, deadline)));
         if (ECDSA.recover(digest, signature) != signer) revert BadSigner();
 
-        _bindings[agent] = Binding(tokenId, sbtOwner, uint64(block.timestamp));
-        agentOf[tokenId] = agent;
+        // Clear stale (old-epoch) leftovers so both reverse links stay one-to-one.
+        uint256 staleToken = _bindings[agent].tokenId;
+        if (staleToken != 0 && _agentOf[staleToken] == agent) delete _agentOf[staleToken];
+        if (prevAgent != address(0) && _bindings[prevAgent].tokenId == tokenId) delete _bindings[prevAgent];
+
+        _bindings[agent] = Binding(tokenId, sbtOwner, uint64(block.timestamp), signerEpoch);
+        _agentOf[tokenId] = agent;
         emit Bound(agent, tokenId, sbtOwner, _handle(agent));
     }
 
     /// @notice The agent removes its own binding.
     function unbind() external {
         _unbind(msg.sender, msg.sender);
+    }
+
+    /// @notice The current holder of the bound Human SBT ends the binding (the human withdraws consent).
+    ///         Also invalidates any unused attestation for `agent`.
+    function unbindByHuman(address agent) external {
+        uint256 tokenId = _bindings[agent].tokenId;
+        if (tokenId == 0) revert NotBound();
+        if (msg.sender != _sbtOwner(tokenId)) revert NotAuthorized();
+        uint256 newNonce = ++nonces[agent];
+        emit NonceInvalidated(agent, newNonce);
+        _unbind(agent, msg.sender);
     }
 
     /// @notice The attestation signer withdraws consent for `agent`: ends an existing binding AND invalidates any
@@ -118,7 +144,7 @@ contract XHumanAgentBinder is EIP712, Ownable2Step {
         uint256 tokenId = _bindings[agent].tokenId;
         if (tokenId == 0) revert NotBound();
         delete _bindings[agent];
-        delete agentOf[tokenId];
+        if (_agentOf[tokenId] == agent) delete _agentOf[tokenId];
         emit Unbound(agent, tokenId, by);
     }
 
@@ -126,10 +152,20 @@ contract XHumanAgentBinder is EIP712, Ownable2Step {
     // Admin (only signer rotation)
     // ------------------------------------------------------------------
 
+    /// @notice Rotate the attestation signer. Advances `signerEpoch`, which voids every existing binding.
+    /// @dev Unused, unexpired attestations are bound to the signer key, not the epoch: never rotate back to a
+    ///      retired key (attestations live at most 10 minutes in the xHuman backend).
     function setSigner(address newSigner) external onlyOwner {
         if (newSigner == address(0)) revert ZeroAddress();
-        emit SignerChanged(signer, newSigner);
+        if (newSigner == signer) revert SameSigner();
+        uint64 newEpoch = ++signerEpoch;
+        emit SignerChanged(signer, newSigner, newEpoch);
         signer = newSigner;
+    }
+
+    /// @dev Disabled: without an owner the signer could never be rotated again.
+    function renounceOwnership() public view override onlyOwner {
+        revert RenounceDisabled();
     }
 
     // ------------------------------------------------------------------
@@ -142,7 +178,7 @@ contract XHumanAgentBinder is EIP712, Ownable2Step {
     ///      were burned and re-minted to the same holder, the old binding would read as valid again.
     function isVerifiedHuman(address agent) external view returns (bool) {
         Binding memory b = _bindings[agent];
-        if (b.tokenId == 0) return false;
+        if (b.tokenId == 0 || b.epoch != signerEpoch) return false;
         if (_sbtOwner(b.tokenId) != b.sbtOwner) return false;
         try AGENT_ID_REGISTRY.balanceOf(agent) returns (uint256 n) {
             return n > 0;
@@ -151,12 +187,20 @@ contract XHumanAgentBinder is EIP712, Ownable2Step {
         }
     }
 
-    /// @return tokenId bound Human SBT tokenId, or 0 when unbound.
+    /// @return tokenId bound Human SBT tokenId, or 0 when unbound (or bound under a retired signer epoch).
     function humanOf(address agent) external view returns (uint256 tokenId) {
-        return _bindings[agent].tokenId;
+        return _isLive(agent) ? _bindings[agent].tokenId : 0;
     }
 
+    /// @return agent bound to `tokenId`, or address(0) when none (or bound under a retired signer epoch).
+    function agentOf(uint256 tokenId) external view returns (address agent) {
+        agent = _agentOf[tokenId];
+        if (agent != address(0) && !_isLive(agent)) return address(0);
+    }
+
+    /// @notice The current-epoch binding of `agent`; all zeros when none.
     function bindingOf(address agent) external view returns (uint256 tokenId, address sbtOwner, uint64 boundAt) {
+        if (!_isLive(agent)) return (0, address(0), 0);
         Binding memory b = _bindings[agent];
         return (b.tokenId, b.sbtOwner, b.boundAt);
     }
@@ -173,6 +217,11 @@ contract XHumanAgentBinder is EIP712, Ownable2Step {
         returns (bytes32)
     {
         return _hashTypedDataV4(keccak256(abi.encode(BIND_TYPEHASH, agent, tokenId, sbtOwner, nonces[agent], deadline)));
+    }
+
+    function _isLive(address agent) private view returns (bool) {
+        Binding storage b = _bindings[agent];
+        return b.tokenId != 0 && b.epoch == signerEpoch;
     }
 
     function _handle(address agent) private view returns (string memory h) {

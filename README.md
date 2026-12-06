@@ -16,8 +16,12 @@ IXHumanAgentBinder(binder).isVerifiedHuman(agentWallet); // true = Agent ID hold
 2. The xHuman backend signer produces an EIP-712 `Bind(agent, tokenId, sbtOwner, nonce, deadline)` attestation after
    the human confirms consent in xHuman.
 3. The **agent wallet itself** calls `bind(tokenId, deadline, signature)` – proving it controls the Agent ID.
-4. The binding is one-to-one (one agent ↔ one SBT token). Either side can end it: the agent via `unbind()`, the signer
-   via `revoke(agent)` when the human withdraws consent (this also invalidates any unused attestation).
+4. The binding is one-to-one (one agent ↔ one SBT token). Any side can end it: the agent via `unbind()`, the human
+   (current SBT holder) via `unbindByHuman(agent)`, or the signer via `revoke(agent)`. The human and signer paths also
+   invalidate any unused attestation for that agent.
+5. Every binding records the `signerEpoch` it was attested under. Rotating the signer (`setSigner`) advances the epoch,
+   so every binding made under the old signer stops counting at once (`isVerifiedHuman` → false) and its slots can be
+   re-bound with a fresh attestation.
 
 `isVerifiedHuman` is a live check (returns false instead of reverting when the registry or SBT revert) and returns `false` if the Agent ID is gone, the SBT was burned, or the
 SBT holder changed since binding.
@@ -35,15 +39,38 @@ SBT holder changed since binding.
 | Function | Purpose |
 |---|---|
 | `bind(tokenId, deadline, signature)` | Agent wallet binds itself to an SBT |
-| `unbind()` / `revoke(agent)` | Agent / signer ends a binding |
+| `unbind()` / `unbindByHuman(agent)` / `revoke(agent)` | Agent / SBT holder / signer ends a binding |
+| `signerEpoch() → uint64` | Current signer epoch (bindings from older epochs are void) |
 | `isVerifiedHuman(agent) → bool` | Access-control check for other dApps |
 | `humanOf(agent) → tokenId` | Bound SBT id (0 = none) |
 | `agentOf(tokenId) → agent` | Reverse lookup |
 | `agentHandle(agent) → string` | `alice` for `alice.ai` |
 | `bindDigest(...)` | EIP-712 digest the signer signs |
 
-Trust model: non-upgradeable; `owner` (2-step) can only rotate the attestation `signer`. The signer can attest bindings
-and revoke them; it cannot bind on behalf of a wallet (the agent must send the tx) nor move funds (the contract holds none).
+Trust model: non-upgradeable; `owner` (2-step, cannot be renounced) can only rotate the attestation `signer`. The signer
+can attest bindings and revoke them; it cannot bind on behalf of a wallet (the agent must send the tx) nor move funds (the
+contract holds none). See [Owner & privileged roles](#owner--privileged-roles).
+
+## Owner & privileged roles
+
+Read from chain; all contracts are source-verified on BscScan. The binder is non-upgradeable and holds no funds.
+
+| Role | Address | Can | Cannot |
+|---|---|---|---|
+| `owner` (Ownable2Step) | `0x81714A558A9a53643e9D30154F0B54C61cb50123` | `setSigner(newSigner)` (also advances `signerEpoch`, voiding all existing bindings); `transferOwnership` (new owner must `acceptOwnership`) | Renounce ownership (reverts `RenounceDisabled`); bind/unbind anyone; upgrade; change the Agent ID registry or Human SBT addresses (immutable); move funds |
+| `signer` | `0xe1580B21b5094A79be07ABf7d959C7DB8C679E0A` (xHuman backend key in Secret Manager) | Sign EIP-712 `Bind` attestations (10-minute TTL) only after the SBT holder signs in to xHuman and confirms; `revoke(agent)` | Bind by itself (the Agent ID wallet must send `bind()`); unbind after it has been rotated out |
+| Human SBT holder | holder of the bound token | `unbindByHuman(agent)` at any time | Bind without the agent wallet's own transaction |
+| Agent ID wallet | any Binance Agent ID holder | `bind()` with a valid attestation; `unbind()` | Bind without an attestation; bind a second SBT |
+
+Read-only dependencies: Binance Agent ID `HandleRegistry` `0x60B9262456dE011F7d15a54CdD8c48bAaa8B022F` (`balanceOf`,
+`handleOf`) and the xHuman Human SBT `0xE3ec133e29adDfbBA26a412c38ed5De37195156f` (`ownerOf`). The binder never
+enumerates or looks up other users' wallets; `agentHandle(address)` only passes through the public registry for the
+address it is given.
+
+Upstream trust: Human SBTs are soulbound (ERC-5192) and issued by xHuman's humanity verification through its cosigner
+`0x8549D77A86848B3aD152C564bB5C6DD6B3eB2345`; the Human SBT proxy owner is `0x81714A558A9a53643e9D30154F0B54C61cb50123`.
+`isVerifiedHuman(agent) == true` therefore means "this Agent ID wallet was linked, with the SBT holder's consent, to a
+Human SBT issued by xHuman's humanity verification".
 
 ## Develop
 

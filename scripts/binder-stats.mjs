@@ -9,9 +9,11 @@
 //    participating contract(s) during the Submission Period."
 //   Submission Period: 2026-11-18 08:00 UTC .. 2026-12-09 08:00 UTC.
 //   "interacting addresses must be addresses that hold an Agent ID" (balanceOf(address) > 0 on the registry).
-// Counting policy used here (conservative): an address counts once iff it sent a successful transaction to the binder
-// that emitted Bound (bind) or Unbound by itself (unbind), is not the deployer/owner/signer, and holds an Agent ID
-// (balanceOf > 0) at the latest block (and, when the RPC serves historical state, at the interaction block).
+// Counting policy used here (conservative): an address counts once iff it is the msg.sender of a successful binder call
+// (Bound.agent = bind() caller; Unbound with agent == by == tx sender = unbind() caller), is not the deployer or any
+// past/present owner or signer (replayed from OwnershipTransferred / SignerChanged), and holds an Agent ID
+// (balanceOf > 0) at one of its interaction blocks (when the RPC serves historical state) and at the evaluation block.
+// All state reads are pinned to the evaluation block = min(latest, end of Submission Period), not to a moving "latest".
 import { writeFileSync } from "node:fs";
 
 const arg = (name, dflt) => { const i = process.argv.indexOf(name); return i < 0 ? dflt : (process.argv[i + 1] ?? true); };
@@ -93,7 +95,6 @@ async function main() {
   const signer = addr(await call(BINDER, SEL.signer));      // signer()
   const epochRes = await call(BINDER, SEL.signerEpoch);
   const deployer = addr("0x" + pad((await rpc("eth_getTransactionByHash", [DEPLOY_TX])).from));
-  const infra = new Set([owner, signer, deployer]);
 
   const winStart = Math.floor(Date.parse(WINDOW.startUtc) / 1000), winEnd = Math.floor(Date.parse(WINDOW.endUtc) / 1000);
   const windowStartBlock = await blockAtOrAfter(winStart, latest);
@@ -101,6 +102,9 @@ async function main() {
   const scanFrom = Math.max(DEPLOY_BLOCK, windowStartBlock), scanTo = Math.min(latest, windowEndBlock ?? latest);
 
   const raw = []; // chunked scan; the node limits ranges to 10,000 blocks
+  // infrastructure addresses: deployer + every owner/signer ever (scan from the deploy block, independent of the window)
+  const infra = new Set([owner, signer, deployer]);
+  const evalBlock = scanTo; const evalTag = hex(evalBlock);
   for (let from = scanFrom; from <= scanTo; from += 10000) await getLogsAdaptive(from, Math.min(from + 9999, scanTo), raw);
   raw.sort((a, b) => num(a.blockNumber) - num(b.blockNumber) || num(a.logIndex) - num(b.logIndex));
 
@@ -113,6 +117,10 @@ async function main() {
 
   const events = raw.map(l => decodeLog(l, blockTime[num(l.blockNumber)], txFrom[l.transactionHash]));
 
+  for (const e of events) { if (e.event === "SignerChanged") { infra.add(e.oldSigner); infra.add(e.newSigner); } }
+  for (const l of raw) if (l.topics[0] === T.OwnershipTransferred || l.topics[0] === T.OwnershipTransferStarted) { infra.add(addr(l.topics[1])); infra.add(addr(l.topics[2])); }
+  infra.delete("0x0000000000000000000000000000000000000000");
+
   // Replay: an Unbound removes the binding; SignerChanged voids every binding (contract: signerEpoch).
   const active = new Map(); let signerRotations = 0;
   for (const e of events) {
@@ -122,24 +130,31 @@ async function main() {
   }
   const bound = events.filter(e => e.event === "Bound"), unbound = events.filter(e => e.event === "Unbound");
 
-  // Interacting addresses = senders of successful binder txs that bound / unbound themselves.
+  // Interacting addresses = msg.sender of successful bind() / unbind() calls.
   const sender = new Map();
   for (const e of events) {
-    const isUserAction = e.event === "Bound" || (e.event === "Unbound" && e.by === e.txFrom && e.agent === e.txFrom);
-    if (isUserAction) { const s = sender.get(e.txFrom) ?? { address: e.txFrom, txHashes: new Set(), firstBlock: e.blockNumber }; s.txHashes.add(e.txHash); sender.set(e.txFrom, s); }
+    const who = e.event === "Bound" ? e.agent : (e.event === "Unbound" && e.by === e.agent && e.txFrom === e.agent ? e.agent : null);
+    if (!who) continue;
+    const s = sender.get(who) ?? { address: who, txHashes: new Set(), blocks: new Set() };
+    s.txHashes.add(e.txHash); s.blocks.add(e.blockNumber); sender.set(who, s);
   }
   const addresses = [];
+  let archive = true;
   for (const s of sender.values()) {
-    const balNow = BigInt(await call(REGISTRY, SEL.balanceOf + pad(s.address))); // balanceOf(address)
-    let balAt = null; try { balAt = String(BigInt(await call(REGISTRY, SEL.balanceOf + pad(s.address), hex(s.firstBlock)))); } catch { /* RPC not archive */ }
-    let handle = ""; try { handle = decodeString(await call(REGISTRY, SEL.handleOf + pad(s.address)), 0); } catch { /* none */ }
+    const bal = async (block) => BigInt(await call(REGISTRY, SEL.balanceOf + pad(s.address), block));
+    const balLatest = await bal("latest");
+    let balEval = null, holdsAtAnyTx = null;
+    try { balEval = await bal(evalTag); holdsAtAnyTx = false; for (const b of s.blocks) if ((await bal(hex(b))) > 0n) holdsAtAnyTx = true; }
+    catch { archive = false; /* RPC is not an archive node: fall back to the latest state */ }
+    let handle = ""; try { handle = decodeString(await call(REGISTRY, SEL.handleOf + pad(s.address), archive ? evalTag : "latest"), 0); } catch { /* none */ }
     const isInfra = infra.has(s.address);
-    const holdsNow = balNow > 0n, holdsAtTx = balAt === null ? null : BigInt(balAt) > 0n;
-    const humanOf = BigInt(await call(BINDER, SEL.humanOf + pad(s.address)));
-    const verified = BigInt(await call(BINDER, SEL.isVerifiedHuman + pad(s.address))) === 1n;
-    addresses.push({ address: s.address, agentIdBalanceLatest: String(balNow), agentIdBalanceAtFirstInteraction: balAt, agentIdHandle: handle || null,
-      isInfrastructureAddress: isInfra, txHashes: [...s.txHashes], activeBindingTokenId: humanOf === 0n ? null : String(humanOf), isVerifiedHumanNow: verified,
-      countsTowardThreshold: holdsNow && holdsAtTx !== false && !isInfra });
+    const holds = (balEval ?? balLatest) > 0n && holdsAtAnyTx !== false;
+    const stateTag = archive ? evalTag : "latest";
+    const humanOf = BigInt(await call(BINDER, SEL.humanOf + pad(s.address), stateTag));
+    const verified = BigInt(await call(BINDER, SEL.isVerifiedHuman + pad(s.address), stateTag)) === 1n;
+    addresses.push({ address: s.address, agentIdBalanceAtEvalBlock: balEval === null ? null : String(balEval), agentIdBalanceLatest: String(balLatest), holdsAgentIdAtAnInteractionBlock: holdsAtAnyTx,
+      agentIdHandle: handle || null, isInfrastructureAddress: isInfra, txHashes: [...s.txHashes], activeBindingTokenId: humanOf === 0n ? null : String(humanOf), isVerifiedHumanAtEvalBlock: verified,
+      countsTowardThreshold: holds && !isInfra });
   }
   const valid = addresses.filter(a => a.countsTowardThreshold);
 
@@ -152,7 +167,7 @@ async function main() {
     method: "eth_getLogs over the binder address (all events), block-by-block replay, eth_call to the Agent ID registry. Read-only.",
     rpc: RPC.replace(/\/\/[^/@]*@/, "//***@"),
     chainId,
-    snapshot: { latestBlock: latest, latestBlockTime: iso(num(latestBlock.timestamp)), latestBlockHash: latestBlock.hash },
+    snapshot: { evaluationBlock: evalBlock, historicalStateAvailable: archive, latestBlock: latest, latestBlockTime: iso(num(latestBlock.timestamp)), latestBlockHash: latestBlock.hash },
     contract: { binder: BINDER, registry: REGISTRY, humanSbt: HUMAN_SBT, deployTx: DEPLOY_TX, deployBlock: num(dep.blockNumber), deployTime: iso(num(depBlock.timestamp)), deployStatus: dep.status === "0x1" ? "success" : "failed",
       deployedAddressFromReceipt: addr(dep.contractAddress), owner, signer, signerEpoch: num(epochRes), deployer, runtimeCodeBytes: (code.length - 2) / 2 },
     rule: { source: "https://www.binance.com/en/support/announcement/detail/95f5dbe0ea674a48a739b59e046648bf",
@@ -169,7 +184,7 @@ async function main() {
     events, crosscheck,
     notes: ["Failed (reverted) transactions emit no events; use --crosscheck to list all txs to the binder via the keyless Etherscan MCP.",
       "Read-only calls to isVerifiedHuman()/humanOf() by other contracts are not transactions and are not counted.",
-      "Addresses are counted once however many times they interact; owner/signer/deployer are excluded."]
+      "Addresses are counted once however many times they interact; deployer and all past/present owners/signers are excluded."]
   };
   const text = JSON.stringify(result, null, 2); if (OUT) writeFileSync(OUT, text + "\n"); else console.log(text);
   console.error(`valid=${valid.length}/${THRESHOLD} gap=${result.counts.gapToThreshold} binds=${result.counts.successfulBindTxs} unbinds=${unbound.length} active=${active.size} latest=${latest}`);

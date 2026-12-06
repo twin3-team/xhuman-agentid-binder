@@ -13,11 +13,14 @@ import json, os
 art = json.load(open('out/XHumanAgentBinder.sol/XHumanAgentBinder.json'))
 strip = lambda s: s.lower().replace('0x', '')
 creation = strip(art['bytecode']['object']) + os.environ['ARGS']
-print('creation bytecode + constructor args == deploy tx input:', creation == strip(os.environ['INPUT']))
+ok1 = creation == strip(os.environ['INPUT'])
+print('creation bytecode + constructor args == deploy tx input:', ok1)
 code, rt = list(strip(os.environ['CODE'])), list(strip(art['deployedBytecode']['object']))
 for refs in art['deployedBytecode']['immutableReferences'].values():
     for r in refs:
         s, n = r['start'] * 2, r['length'] * 2
         code[s:s+n] = rt[s:s+n] = ['0'] * n
-print('runtime bytecode == on-chain code (immutable slots masked):', code == rt)
+ok2 = code == rt
+print('runtime bytecode == on-chain code (immutable slots masked):', ok2)
+raise SystemExit(0 if ok1 and ok2 else 1)
 PY

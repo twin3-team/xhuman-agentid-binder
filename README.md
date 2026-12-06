@@ -32,7 +32,8 @@ SBT holder changed since binding.
 |---|---|
 | Binance Agent ID registry (SPACE ID, ERC-721 `AI`) | `0x60B9262456dE011F7d15a54CdD8c48bAaa8B022F` |
 | xHuman / Twin3 Human SBT (soulbound ERC-721) | `0xE3ec133e29adDfbBA26a412c38ed5De37195156f` |
-| XHumanAgentBinder | _TBD after mainnet deploy_ |
+| **XHumanAgentBinder v1.1** (live) | [`0x041EE45770F954419cd1040598ebb64A0a777fb0`](https://bscscan.com/address/0x041EE45770F954419cd1040598ebb64A0a777fb0#code) — deploy tx `0xeb11df8af876b0100e0c62cd4a45a208ccb9ac6f2ad944ba57d0b0ad210707ea` (block 137684681); verified on BscScan and [Sourcify](https://repo.sourcify.dev/56/0x041EE45770F954419cd1040598ebb64A0a777fb0) |
+| XHumanAgentBinder v1.0 | `0xa48156a1d15eda478d692d428fe2b92cf3531a12` — **deprecated, never used** (0 bindings); superseded by v1.1 |
 
 ## Interface
 

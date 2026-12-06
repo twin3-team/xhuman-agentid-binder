@@ -11,3 +11,13 @@ jobs:
       - run: forge test -vv
       - name: Fork tests (BSC mainnet, read-only)
         run: BSC_RPC_URL=https://bsc-rpc.publicnode.com forge test --match-contract ForkTest -vv
+  third-party-agent-example:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: examples/third-party-agent
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - run: npm test

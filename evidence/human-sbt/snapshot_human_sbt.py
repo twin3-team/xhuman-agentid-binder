@@ -795,10 +795,10 @@ def main() -> int:
         "can_claim_unique_verified_humans": False,
         "reason": (
             "On-chain data counts Soulbound Tokens and holder addresses, not unique natural persons. "
-            "Each currently valid token is issued by the contract cosigner via mintFor after xHuman's "
-            "off-chain humanity verification, one token per address, with burn-then-remint disabled in "
-            "the current Twin3V6 implementation. That is a credential / address count, not a unique-person count. "
-            "This matches twin3's public disclosure standard (credentials issued, not unique people)."
+            "xHuman's public product documentation describes mintFor as following an off-chain humanity "
+            "check, one token per address; this snapshot does not independently verify that off-chain process "
+            "or equate addresses with unique people. Official wording treats the figure as credentials issued, "
+            "not unique people."
         ),
     }
 
@@ -924,7 +924,9 @@ def main() -> int:
                 )
                 if layout_confirmed_v6 and minted_from_counter >= 140_000
                 else (
-                    f"Do not use「14 萬」wording at this snapshot: ever-minted is {minted_from_counter:,}, which is below 140,000."
+                    "Do not use「14 萬」wording at this snapshot: V6 layout was not confirmed, so minted-from-slot-0 is not an authoritative ever-minted count."
+                    if not layout_confirmed_v6
+                    else f"Do not use「14 萬」wording at this snapshot: ever-minted is {minted_from_counter:,}, which is below 140,000."
                 )
             ),
             "not_supported": [
@@ -936,12 +938,19 @@ def main() -> int:
     }
 
     if log_result:
-        log_result["complete_versus_state"] = log_result["mint_transfer_events"] == minted_from_counter
-        log_result["mint_event_gap_versus_currentTokenId"] = minted_from_counter - log_result["mint_transfer_events"]
-        log_result["authoritative_minted_source"] = (
-            "storage slot 0 _currentTokenId - 1, cross-checked with totalSupply"
-            + (" and a complete ownerOf enumeration" if enum_result and enum_result.get("existing_tokens") == total_supply else "")
-        )
+        if layout_confirmed_v6:
+            log_result["complete_versus_state"] = log_result["mint_transfer_events"] == minted_from_counter
+            log_result["mint_event_gap_versus_currentTokenId"] = minted_from_counter - log_result["mint_transfer_events"]
+            log_result["authoritative_minted_source"] = (
+                "storage slot 0 _currentTokenId - 1, cross-checked with totalSupply"
+                + (" and a complete ownerOf enumeration" if enum_result and enum_result.get("existing_tokens") == total_supply else "")
+            )
+        else:
+            log_result["complete_versus_state"] = None
+            log_result["mint_event_gap_versus_currentTokenId"] = None
+            log_result["authoritative_minted_source"] = (
+                "withheld: V6 layout was not confirmed, so slot 0 is not an authoritative minted source"
+            )
         log_result["limitation"] = (
             "Explorer getLogs can silently cap or under-return windows. Log totals are retrieved-only and "
             "must not be used as the minted or holder count unless they agree with contract state. "
@@ -949,8 +958,8 @@ def main() -> int:
         )
         snapshot["cross_checks"]["transfer_logs"] = log_result
         snapshot["cross_checks"]["log_vs_state"] = {
-            "mints_match_counter": log_result["mint_transfer_events"] == minted_from_counter,
-            "burns_match_gap": log_result["burn_transfer_events"] == burned_from_counter,
+            "mints_match_counter": (log_result["mint_transfer_events"] == minted_from_counter) if layout_confirmed_v6 else None,
+            "burns_match_gap": (log_result["burn_transfer_events"] == burned_from_counter) if layout_confirmed_v6 else None,
             "peer_to_peer_transfer_events_retrieved": log_result["peer_to_peer_transfer_events"],
             "valid_from_retrieved_logs": log_result["mint_transfer_events"] - log_result["burn_transfer_events"],
             "holders_sha256_match": (
@@ -980,10 +989,12 @@ def main() -> int:
     eip(f"wrote {args.out}")
     print(json.dumps({
         "block": bn,
-        "total_ever_minted_sbt": minted_from_counter,
+        "total_ever_minted_sbt": minted_from_counter if layout_confirmed_v6 else None,
         "currently_valid_sbt": valid,
         "unique_holder_addresses": (enum_result or {}).get("unique_holder_addresses"),
-        "burns": burned_from_counter,
+        "burns": burned_from_counter if layout_confirmed_v6 else None,
+        "minted_from_slot0_raw": minted_from_counter,
+        "minted_from_slot0_authoritative": layout_confirmed_v6,
         "logs": {k: log_result[k] for k in ("mint_transfer_events", "burn_transfer_events", "peer_to_peer_transfer_events") } if log_result else None,
         "out": args.out,
     }, indent=2))

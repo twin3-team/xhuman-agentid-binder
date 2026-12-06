@@ -129,7 +129,7 @@
   },
   "verified_human_claim": {
     "can_claim_unique_verified_humans": false,
-    "reason": "On-chain data counts Soulbound Tokens and holder addresses, not unique natural persons. Each currently valid token is issued by the contract cosigner via mintFor after xHuman's off-chain humanity verification, one token per address, with burn-then-remint disabled in the current Twin3V6 implementation. That is a credential / address count, not a unique-person count. This matches twin3's public disclosure standard (credentials issued, not unique people)."
+    "reason": "On-chain data counts Soulbound Tokens and holder addresses, not unique natural persons. xHuman's public product documentation describes mintFor as following an off-chain humanity check, one token per address; this snapshot does not independently verify that off-chain process or equate addresses with unique people. Official wording treats the figure as credentials issued, not unique people."
   },
   "bscscan_evidence_links": {
     "proxy": "https://bscscan.com/address/0xE3ec133e29adDfbBA26a412c38ed5De37195156f",

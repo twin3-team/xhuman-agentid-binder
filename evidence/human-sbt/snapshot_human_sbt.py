@@ -29,6 +29,8 @@ Environment (never printed):
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import argparse
 import hashlib
 import json
@@ -328,15 +330,38 @@ def enumerate_owners(
                 if len(decoded) != len(ids):
                     raise RuntimeError(f"multicall length {len(decoded)} != {len(ids)}")
                 out = []
+                unresolved = []
                 for tid, (ok, data) in zip(ids, decoded):
-                    if not ok or not data or data == "0x" or len(data) < 66:
-                        out.append((tid, None))
-                    else:
+                    if ok and data and data != "0x" and len(data) >= 66:
                         owner = "0x" + data[-40:]
                         if owner == "0x" + "0" * 40:
-                            out.append((tid, None))
+                            unresolved.append(tid)
                         else:
                             out.append((tid, owner.lower()))
+                    else:
+                        unresolved.append(tid)
+                if unresolved:
+                    # Distinguish ERC-721 nonexistent (burned/never-minted) from RPC/execution failure.
+                    for tid in unresolved:
+                        try:
+                            raw_one = rpc_call(
+                                [rpc],
+                                "eth_call",
+                                [{"to": PROXY, "data": SEL_OWNER_OF + pad_uint(tid)}, block_tag],
+                                timeout=30,
+                            )
+                            if not raw_one or raw_one == "0x" or len(raw_one) < 66:
+                                raise RuntimeError("empty ownerOf")
+                            owner = "0x" + raw_one[-40:]
+                            if owner == "0x" + "0" * 40:
+                                raise RuntimeError("zero owner")
+                            out.append((tid, owner.lower()))
+                        except Exception as exc:
+                            msg = str(exc).lower()
+                            if "0x7e273289" in msg or "nonexistent" in msg or "invalid token" in msg:
+                                out.append((tid, None))
+                            else:
+                                raise RuntimeError(f"ownerOf({tid}) unresolved: {exc}") from exc
                 return start, out
             except Exception as exc:
                 last_exc = exc
@@ -408,6 +433,9 @@ def scan_logs_mcp(
     last_event_block = None
     last_event_tx = None
     unique_mint_to: set[str] = set()
+    failed_leaves: list[dict] = []
+    capped_single_blocks: list[int] = []
+    attempts: dict[tuple[int, int], int] = {}
     unique_current: dict[int, str] = {}  # tokenId -> owner from logs (private to this fn)
     # We will not persist unique_current addresses; only counts.
 
@@ -465,18 +493,21 @@ def scan_logs_mcp(
                 continue
 
         status = str(data.get("status"))
+        message = str(data.get("message") or "")
         result = data.get("result") or []
-        if isinstance(result, str):
-            # often an error message
-            eip(f"  get_logs {fr}-{to} message={data.get('message')} result={result[:160]}")
-            if to == fr:
-                time.sleep(0.5)
+        failed_query = isinstance(result, str) or (
+            status not in ("0", "1")
+        ) or (
+            status == "0" and "no records" not in message.lower() and message.lower() not in ("ok", "")
+        )
+        if failed_query:
+            eip(f"  get_logs {fr}-{to} failed status={status} message={message} result={str(result)[:160]}")
+            attempts[(fr, to)] = attempts.get((fr, to), 0) + 1
+            if attempts[(fr, to)] <= 5:
+                stack.append((fr, to))
+                time.sleep(max(sleep_s, 0.8))
                 continue
-            mid = (fr + to) // 2
-            stack.append((mid + 1, to))
-            stack.append((fr, mid))
-            splits += 1
-            time.sleep(sleep_s)
+            failed_leaves.append({"from": fr, "to": to, "status": status, "message": message[:200]})
             continue
 
         n = len(result) if isinstance(result, list) else 0
@@ -488,6 +519,10 @@ def scan_logs_mcp(
             splits += 1
             time.sleep(sleep_s)
             continue
+
+        if n >= ETHERSCAN_LOG_CAP and fr == to:
+            capped_single_blocks.append(fr)
+            eip(f"  single-block cap at {fr}: n={n}; counting these {n} events but marking logs incomplete")
 
         for ev in result:
             topics = ev.get("topics") or []
@@ -553,7 +588,10 @@ def scan_logs_mcp(
         "first_mint_tx": first_mint_tx,
         "last_transfer_event_block": last_event_block,
         "last_transfer_event_tx": last_event_tx,
-        "note": "Ranges returning the 100-result cap were recursively split so the count is complete, not truncated.",
+        "note": "Ranges returning the 100-result cap were recursively split. This does not prove completeness: a single-block 100-result leaf, a failed leaf, or a short/empty explorer response can still under-count. Do not use these log totals as the minted or holder count unless they agree with contract state.",
+        "failed_leaves": failed_leaves,
+        "capped_single_blocks": capped_single_blocks,
+        "retrieved_only": True,
     }
 
 
@@ -583,7 +621,7 @@ def main() -> int:
 
     mcp_url = os.environ.get("ETHERSCAN_MCP_URL", DEFAULT_MCP)
 
-    eip(f"resolving pinned block via {urls[0]}")
+    eip("resolving snapshot block (RPC endpoints not printed)")
     if args.block:
         bn = args.block
     else:
@@ -594,21 +632,32 @@ def main() -> int:
     block_tag = hex(bn)
     eip(f"pinned block {bn} {fmt_ts(ts)['taipei']}")
 
-    # Public dataseeds often lack even recently-finalized state ("missing trie node").
-    # If ownerOf(1) cannot be read at the pinned block, retarget to a fresh latest head.
+    def _is_missing_state(exc: Exception) -> bool:
+        msg = str(exc).lower()
+        return any(s in msg for s in ("missing trie node", "header not found", "missing historical", "unknown block"))
+
     try:
-        probe = eth_call(urls, SEL_OWNER_OF + pad_uint(1), block_tag)
+        probe = eth_call(urls, SEL_TOTAL_SUPPLY, block_tag)
         if not probe or probe == "0x":
-            raise RuntimeError("empty ownerOf(1)")
-        eip(f"ownerOf(1) at pinned block ok")
+            raise RuntimeError("empty totalSupply")
+        eip(f"state readable at block {bn}")
+        snapshot_consistency = "pinned_block"
     except Exception as exc:
-        eip(f"ownerOf(1) failed at block {bn}: {exc}; retargeting to latest")
+        if args.block and not _is_missing_state(exc):
+            raise
+        if args.block:
+            raise SystemExit(
+                f"Refusing to snapshot: block {bn} state is unavailable on the configured RPCs ({exc}). "
+                "Public BSC nodes often have no historical trie. Omit --block to snapshot at a live head."
+            ) from exc
+        eip(f"block {bn} state unavailable ({exc}); taking a fresh head and reading it as latest")
         bn = int(rpc_call(urls, "eth_blockNumber", []), 16)
         blk = rpc_call(urls, "eth_getBlockByNumber", [hex(bn), False])
         block_hash = blk["hash"]
         ts = int(blk["timestamp"], 16)
-        block_tag = "latest"  # latest-state; snapshot still records the head block we observed
-        eip(f"retargeted head {bn} {fmt_ts(ts)['taipei']} (eth_call uses 'latest')")
+        block_tag = "latest"
+        snapshot_consistency = "live_head_latest_tag"
+        eip(f"fresh head {bn} {fmt_ts(ts)['taipei']}")
 
     # Latest-state views at pinned block
     total_supply = int(eth_call(urls, SEL_TOTAL_SUPPLY, block_tag), 16)
@@ -629,6 +678,16 @@ def main() -> int:
         f"_currentTokenId={current_token_id} minted_from_counter={minted_from_counter}"
     )
 
+    token_by_index = {}
+    if total_supply > 0:
+        try:
+            token_by_index["index_0"] = int(eth_call(urls, SEL_TOKEN_BY_INDEX + pad_uint(0), block_tag), 16)
+            token_by_index["index_last"] = int(
+                eth_call(urls, SEL_TOKEN_BY_INDEX + pad_uint(total_supply - 1), block_tag), 16
+            )
+        except Exception as exc:
+            eip(f"tokenByIndex check failed: {exc}")
+
     # Creation via Etherscan MCP
     creation = None
     try:
@@ -639,9 +698,19 @@ def main() -> int:
         )
         if cre.get("status") == "1" and cre.get("result"):
             creation = cre["result"][0]
+            txh = creation.get("txHash")
+            creation_rpc_checked = False
+            if txh:
+                try:
+                    tx = rpc_call(urls, "eth_getTransactionByHash", [txh])
+                    if tx and int(tx.get("blockNumber") or "0x0", 16) == int(creation["blockNumber"]):
+                        creation_rpc_checked = True
+                except Exception as exc:
+                    eip(f"creation tx RPC cross-check failed: {exc}")
+            creation["rpc_cross_checked"] = creation_rpc_checked
             eip(
-                f"creation tx={creation.get('txHash')} block={creation.get('blockNumber')} "
-                f"time={creation.get('timestamp')}"
+                f"creation tx={txh} block={creation.get('blockNumber')} "
+                f"time={creation.get('timestamp')} rpc_cross_checked={creation_rpc_checked}"
             )
     except Exception as exc:
         eip(f"creation lookup failed: {exc}")
@@ -717,13 +786,19 @@ def main() -> int:
             "block_hash": block_hash,
             "timestamp": fmt_ts(ts),
             "method_block_tag": block_tag,
+            "consistency": snapshot_consistency,
         },
         "creation": {
             "transaction_hash": creation.get("txHash") if creation else None,
             "block_number": creation_block,
             "timestamp": fmt_ts(creation_ts) if creation_ts else None,
             "deployer": creation.get("contractCreator") if creation else None,
-            "source": "Etherscan V2 getcontractcreation via keyless MCP, cross-checked with eth_getTransactionByHash",
+            "source": (
+                "Etherscan V2 getcontractcreation via keyless MCP, cross-checked with eth_getTransactionByHash"
+                if creation and creation.get("rpc_cross_checked")
+                else "Etherscan V2 getcontractcreation via keyless MCP (RPC cross-check not confirmed)"
+            ),
+            "rpc_cross_checked": bool(creation and creation.get("rpc_cross_checked")),
         },
         "counts": {
             "total_ever_minted_sbt": minted_from_counter,
@@ -735,7 +810,12 @@ def main() -> int:
         "cross_checks": {
             "totalSupply": total_supply,
             "currentTokenId_slot0": current_token_id,
-            "minted_equals_totalSupply_plus_burns": minted_from_counter == total_supply + burned_from_counter,
+            "token_by_index": token_by_index,
+            "enumeration_matches_totalSupply": (
+                None
+                if not enum_result
+                else enum_result.get("existing_tokens") == total_supply
+            ),
             "ownerOf_enumeration": enum_result,
             "transfer_logs": log_result,
             "log_vs_state": None,
@@ -760,11 +840,17 @@ def main() -> int:
         "phrase_guidance": {
             "exact_snapshot": f"At block {bn} ({fmt_ts(ts)['taipei']} Asia/Taipei), the contract had {minted_from_counter:,} Human SBTs ever minted and {valid:,} currently valid, by totalSupply and _currentTokenId.",
             "supported_140000_wording": (
-                "「14 萬個數位身份已發行」is supported only as a conservative, rounded-down description of issued Human SBT credentials "
-                f"(exact ever-minted and currently-valid count at this snapshot: {minted_from_counter:,}). "
-                "Do not say exactly 140,000. Do not say 14 萬 unique verified humans or unique people. "
-                "Preferred exact phrase: 「截至 %s（台北時間），Human SBT 累計鑄造 %s 枚，目前有效 %s 枚」。"
-                % (fmt_ts(ts)["taipei"], f"{minted_from_counter:,}", f"{minted_from_counter:,}")
+                (
+                    "「14 萬個數位身份已發行」is supported only as a conservative, rounded-down description of issued Human SBT credentials "
+                    f"(exact ever-minted count at this snapshot: {minted_from_counter:,}; currently valid: {valid:,}). "
+                    "Do not say exactly 140,000. Do not say 14 萬 unique verified humans or unique people. "
+                    "Preferred exact phrase: 「截至 %s（台北時間），Human SBT 累計鑄造 %s 枚，目前有效 %s 枚」。"
+                    % (fmt_ts(ts)["taipei"], f"{minted_from_counter:,}", f"{valid:,}")
+                )
+                if minted_from_counter >= 140_000
+                else (
+                    f"Do not use「14 萬」wording at this snapshot: ever-minted is {minted_from_counter:,}, which is below 140,000."
+                )
             ),
             "not_supported": [
                 "exactly 140,000 SBTs or identities",
@@ -774,14 +860,43 @@ def main() -> int:
         },
     }
 
-    if enum_result and log_result:
+    if log_result:
+        log_result["complete_versus_state"] = log_result["mint_transfer_events"] == minted_from_counter
+        log_result["mint_event_gap_versus_currentTokenId"] = minted_from_counter - log_result["mint_transfer_events"]
+        log_result["authoritative_minted_source"] = (
+            "storage slot 0 _currentTokenId - 1, cross-checked with totalSupply"
+            + (" and a complete ownerOf enumeration" if enum_result and enum_result.get("existing_tokens") == total_supply else "")
+        )
+        log_result["limitation"] = (
+            "Explorer getLogs can silently cap or under-return windows. Log totals are retrieved-only and "
+            "must not be used as the minted or holder count unless they agree with contract state. "
+            "Zero burns or peer-to-peer transfers in the retrieved set are statements about that set only."
+        )
+        snapshot["cross_checks"]["transfer_logs"] = log_result
         snapshot["cross_checks"]["log_vs_state"] = {
             "mints_match_counter": log_result["mint_transfer_events"] == minted_from_counter,
             "burns_match_gap": log_result["burn_transfer_events"] == burned_from_counter,
-            "peer_to_peer_transfers": log_result["peer_to_peer_transfer_events"],
-            "valid_from_logs": log_result["mint_transfer_events"] - log_result["burn_transfer_events"],
-            "holders_sha256_match": log_result.get("holders_sha256_from_logs") == enum_result.get("holders_sha256"),
+            "peer_to_peer_transfer_events_retrieved": log_result["peer_to_peer_transfer_events"],
+            "valid_from_retrieved_logs": log_result["mint_transfer_events"] - log_result["burn_transfer_events"],
+            "holders_sha256_match": (
+                None
+                if not enum_result
+                else log_result.get("holders_sha256_from_logs") == enum_result.get("holders_sha256")
+            ),
+            "authoritative": "state_and_ownerOf_enumeration",
         }
+
+    if enum_result and enum_result.get("existing_tokens") != total_supply:
+        snapshot["counts"]["unique_holder_addresses"] = None
+        snapshot["cross_checks"]["enumeration_authoritative"] = False
+        eip(
+            f"ERROR: ownerOf existing={enum_result.get('existing_tokens')} != totalSupply={total_supply}; "
+            "holder count withheld"
+        )
+        Path(args.out).write_text(json.dumps(snapshot, indent=2) + "\n")
+        return 2
+    elif enum_result:
+        snapshot["cross_checks"]["enumeration_authoritative"] = True
 
     os.makedirs(os.path.dirname(os.path.abspath(args.out)) or ".", exist_ok=True)
     with open(args.out, "w") as f:

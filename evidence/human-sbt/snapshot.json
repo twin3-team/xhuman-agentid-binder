@@ -37,7 +37,8 @@
       "utc": "2026-12-06T14:15:58Z",
       "taipei": "2026-12-06T22:15:58+08:00"
     },
-    "method_block_tag": "0x8365071"
+    "method_block_tag": "0x8365071",
+    "consistency": "pinned_block"
   },
   "creation": {
     "transaction_hash": "0xd16946115a924e48ffba49a3b6074c60cb9d33d9ed9a1b68f3fd3d677cb69ac2",
@@ -48,7 +49,8 @@
       "taipei": "2025-05-22T11:44:54+08:00"
     },
     "deployer": "0x344659f3ef3c2d2a0cdf071ea13fa87867777777",
-    "source": "Etherscan V2 getcontractcreation via keyless MCP, cross-checked with eth_getTransactionByHash"
+    "source": "Etherscan V2 getcontractcreation via keyless MCP, cross-checked with eth_getTransactionByHash",
+    "rpc_cross_checked": true
   },
   "counts": {
     "total_ever_minted_sbt": 143911,
@@ -60,7 +62,6 @@
   "cross_checks": {
     "totalSupply": 143911,
     "currentTokenId_slot0": 143912,
-    "minted_equals_totalSupply_plus_burns": true,
     "ownerOf_enumeration": {
       "token_ids_queried": 143911,
       "existing_tokens": 143911,
@@ -89,13 +90,16 @@
       "first_mint_tx": "0xe64c972b5ceb667f6ee64dcc58c262e15e81b5a1e932054c11a579dca1350a11",
       "last_transfer_event_block": 137394705,
       "last_transfer_event_tx": "0xc2456e56cc5f151503c0f93603c8448c3123fe86c6c9aaab889c088b2762b10f",
-      "note": "Ranges returning the 100-result cap were recursively split so the count is complete, not truncated.",
+      "note": "Ranges returning the 100-result cap were recursively split. This does not prove completeness: a single-block 100-result leaf, a failed leaf, or a short/empty explorer response can still under-count. Do not use these log totals as the minted or holder count unless they agree with contract state.",
       "head_block_at_log_scan_end": 137781100,
       "head_block_at_log_scan_start": 137777265,
       "complete_versus_state": false,
       "mint_event_gap_versus_currentTokenId": 9555,
       "authoritative_minted_source": "storage slot 0 _currentTokenId - 1, cross-checked with totalSupply and a complete ownerOf enumeration of ids 1..minted",
-      "limitation": "The Etherscan keyless getLogs API silently caps a window at 100 results and, on some wide windows, returns a shorter or empty set even when later/finer queries disagree. The scan split every 100-result window, but a 9,555-event gap versus contract state remains, so log totals are not used as the minted or holder count. Among the events that were returned: 0 burns and 0 peer-to-peer transfers, which is consistent with soulbound semantics and with every token id 1..143,911 still existing."
+      "limitation": "The Etherscan keyless getLogs API silently caps a window at 100 results and, on some wide windows, returns a shorter or empty set even when later/finer queries disagree. The scan split every 100-result window, but a 9,555-event gap versus contract state remains, so log totals are not used as the minted or holder count. Among the events that were returned: 0 burns and 0 peer-to-peer transfers, which is consistent with soulbound semantics and with every token id 1..143,911 still existing.",
+      "retrieved_only": true,
+      "failed_leaves": [],
+      "capped_single_blocks": []
     },
     "log_vs_state": {
       "mints_match_counter": false,
@@ -104,7 +108,13 @@
       "valid_from_retrieved_logs": 134356,
       "holders_sha256_match": false,
       "authoritative": "state_and_ownerOf_enumeration"
-    }
+    },
+    "token_by_index": {
+      "index_0": 1,
+      "index_last": 143911
+    },
+    "enumeration_matches_totalSupply": true,
+    "enumeration_authoritative": true
   },
   "verified_human_claim": {
     "can_claim_unique_verified_humans": false,

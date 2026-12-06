@@ -12,7 +12,7 @@ The public files in this directory contain **aggregate counts only**. They do no
 Python 3.10+, no third-party packages. `curl` is used for the Etherscan keyless MCP. Optional: any public BSC HTTPS RPC (the defaults are official dataseeds plus publicnode).
 
 ```bash
-python3 scripts/snapshot_human_sbt.py --out evidence/human-sbt/snapshot.json
+python3 evidence/human-sbt/snapshot_human_sbt.py --out evidence/human-sbt/snapshot.json
 ```
 
 Useful flags: `--skip-logs` (state + `ownerOf` enumeration only), `--skip-enum` (state + Transfer logs only), `--block N` (pin a block; public RPCs often lack historical state, in which case the script retargets to `latest`).

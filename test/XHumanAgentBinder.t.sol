@@ -579,4 +579,61 @@ contract XHumanAgentBinderTest is Test {
         assertFalse(b.isVerifiedHuman(agent));
         assertEq(b.humanOf(agent), 0);
     }
+
+    function test_setSigner_same_signer_reverts() public {
+        vm.prank(owner);
+        vm.expectRevert(XHumanAgentBinder.SameSigner.selector);
+        b.setSigner(signer);
+    }
+
+    function test_stale_revoke_after_token_reassigned_keeps_new_binding() public {
+        _bind(agent, 1, holder);
+        _rotate();
+        _bindWith(newSignerPk, agent2, 1, holder);
+        // agent's stale record was cleared when agent2 claimed token 1
+        vm.prank(vm.addr(newSignerPk));
+        b.revoke(agent);
+        assertEq(b.agentOf(1), agent2);
+        assertTrue(b.isVerifiedHuman(agent2));
+    }
+
+    function test_stale_unbindByHuman_before_reassignment() public {
+        _bind(agent, 1, holder);
+        _rotate();
+        vm.prank(holder);
+        b.unbindByHuman(agent);
+        _bindWith(newSignerPk, agent2, 1, holder);
+        assertEq(b.agentOf(1), agent2);
+    }
+
+    function test_stale_unbindByHuman_after_reassignment_reverts_notbound() public {
+        _bind(agent, 1, holder);
+        _rotate();
+        _bindWith(newSignerPk, agent2, 1, holder);
+        vm.prank(holder);
+        vm.expectRevert(XHumanAgentBinder.NotBound.selector);
+        b.unbindByHuman(agent);
+        assertTrue(b.isVerifiedHuman(agent2));
+    }
+
+    function test_stale_unbind_by_agent_after_reassignment_reverts_notbound() public {
+        _bind(agent, 1, holder);
+        _rotate();
+        _bindWith(newSignerPk, agent2, 1, holder);
+        vm.prank(agent);
+        vm.expectRevert(XHumanAgentBinder.NotBound.selector);
+        b.unbind();
+        assertEq(b.agentOf(1), agent2);
+    }
+
+    function test_unbindByHuman_after_sbt_owner_change_only_new_holder() public {
+        _bind(agent, 1, holder);
+        sbt.mint(holder2, 1); // mock: ownership moves
+        vm.prank(holder);
+        vm.expectRevert(XHumanAgentBinder.NotAuthorized.selector);
+        b.unbindByHuman(agent);
+        vm.prank(holder2);
+        b.unbindByHuman(agent);
+        assertEq(b.humanOf(agent), 0);
+    }
 }

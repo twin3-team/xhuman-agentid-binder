@@ -70,6 +70,7 @@ contract XHumanAgentBinder is EIP712, Ownable2Step {
     error NotAuthorized();
     error ZeroAddress();
     error RenounceDisabled();
+    error SameSigner();
 
     constructor(address registry, address sbt, address initialSigner, address initialOwner)
         EIP712("XHumanAgentBinder", "1")
@@ -152,8 +153,11 @@ contract XHumanAgentBinder is EIP712, Ownable2Step {
     // ------------------------------------------------------------------
 
     /// @notice Rotate the attestation signer. Advances `signerEpoch`, which voids every existing binding.
+    /// @dev Unused, unexpired attestations are bound to the signer key, not the epoch: never rotate back to a
+    ///      retired key (attestations live at most 10 minutes in the xHuman backend).
     function setSigner(address newSigner) external onlyOwner {
         if (newSigner == address(0)) revert ZeroAddress();
+        if (newSigner == signer) revert SameSigner();
         uint64 newEpoch = ++signerEpoch;
         emit SignerChanged(signer, newSigner, newEpoch);
         signer = newSigner;

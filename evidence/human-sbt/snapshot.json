@@ -1,0 +1,159 @@
+{
+  "schema": "twin3.human-sbt.onchain-evidence.v1",
+  "generated_at_taipei": "2026-12-06T22:16:25+08:00",
+  "chain": {
+    "id": 56,
+    "name": "BNB Smart Chain"
+  },
+  "contract": {
+    "proxy": "0xE3ec133e29adDfbBA26a412c38ed5De37195156f",
+    "implementation_eip1967": "0x50c9ec747c468a16011badf1044b6cd272375dee",
+    "implementation_known_v6": "0x50c9Ec747c468A16011BADf1044B6cD272375dee",
+    "implementation_matches_known_v6": true,
+    "name": "Twin3",
+    "symbol": "Twin3",
+    "owner": "0x81714a558a9a53643e9d30154f0b54c61cb50123",
+    "cosigner": "0x8549d77a86848b3ad152c564bb5c6dd6b3eb2345",
+    "semantics": {
+      "source": "Twin3V6 verified source, applied only when implementation matches 0x50c9…5dee and slot 1/17 checks pass; not an independent audit of off-chain humanity verification.",
+      "token_standard": "ERC-721 enumerable; ERC-5192 reported only if supportsInterface(0xb45a3c0e) is true in interfaces_checked",
+      "mint": "V6 mintFor(to, matrix) onlyCosigner; one token per address; token ids sequential from 1 via _currentTokenId",
+      "burn": "V6 owner self-burn only; no SBT-level revoke",
+      "currently_valid_definition": "ERC-721 totalSupply() = currently existing tokens",
+      "layout": "_currentTokenId is storage slot 0 (next id). Slot 1 matches getCosigner() and slot 17 matches the known Agent SBT."
+    },
+    "interfaces_checked": {
+      "ERC-165": true,
+      "ERC-721": true,
+      "ERC-721Enumerable": true,
+      "ERC-721Metadata": true,
+      "ERC-5192": true
+    },
+    "storage_layout_check": {
+      "slot0_uint": 143912,
+      "slot1_address": "0x8549d77a86848b3ad152c564bb5c6dd6b3eb2345",
+      "slot17_address": "0x222b0b85fbdd1c4ea0ff34d46051e7a4e6eb5d7b",
+      "slot1_matches_getCosigner": true,
+      "slot17_matches_known_agent_sbt": true,
+      "v6_layout_confirmed": true
+    }
+  },
+  "snapshot": {
+    "block_number": 137777265,
+    "block_hash": "0x1935312a342a75384cb46c525cdaa8f4c3da70b9aebd0d5f5210f00aac8fa778",
+    "timestamp": {
+      "unix": 1796566558,
+      "utc": "2026-12-06T14:15:58Z",
+      "taipei": "2026-12-06T22:15:58+08:00"
+    },
+    "method_block_tag": "0x8365071",
+    "consistency": "pinned_block"
+  },
+  "creation": {
+    "transaction_hash": "0xd16946115a924e48ffba49a3b6074c60cb9d33d9ed9a1b68f3fd3d677cb69ac2",
+    "block_number": 50094701,
+    "timestamp": {
+      "unix": 1747885494,
+      "utc": "2025-05-22T03:44:54Z",
+      "taipei": "2025-05-22T11:44:54+08:00"
+    },
+    "deployer": "0x344659f3ef3c2d2a0cdf071ea13fa87867777777",
+    "source": "Etherscan V2 getcontractcreation via keyless MCP, cross-checked with eth_getTransactionByHash",
+    "rpc_cross_checked": true
+  },
+  "counts": {
+    "total_ever_minted_sbt": 143911,
+    "currently_valid_sbt": 143911,
+    "burned_or_unminted_gap_sbt": 0,
+    "unique_holder_addresses": 143911,
+    "verifiable_unique_verified_humans": null,
+    "minted_from_slot0_raw": 143911,
+    "minted_from_slot0_authoritative": true
+  },
+  "cross_checks": {
+    "totalSupply": 143911,
+    "currentTokenId_slot0": 143912,
+    "ownerOf_enumeration": {
+      "token_ids_queried": 143911,
+      "existing_tokens": 143911,
+      "missing_or_burned_or_unminted": 0,
+      "missing_id_samples": [],
+      "unique_holder_addresses": 143911,
+      "addresses_holding_more_than_one": 0,
+      "max_tokens_per_address": 1,
+      "holders_sha256": "ec0e457056a3440c219c41e5b566d8bf4da4b715e7483e0a05d83b1e8e1c7683",
+      "holders_commitment_spec": "sha256 of sorted lowercase 0x-addresses joined by newline, with a trailing newline (empty set: empty string)",
+      "enumeration_method": "Multicall3 aggregate3 ownerOf batches against the snapshot block tag"
+    },
+    "transfer_logs": {
+      "provider": "etherscan-keyless-mcp",
+      "from_block": 50094701,
+      "to_block": 137777265,
+      "requests": 4077,
+      "splits": 2038,
+      "mint_transfer_events": 134356,
+      "burn_transfer_events": 0,
+      "peer_to_peer_transfer_events": 0,
+      "unique_mint_recipient_addresses": 134356,
+      "unique_current_holder_addresses_from_logs": 134356,
+      "holders_sha256_from_logs": "4af9b79d64ce2881760bd16325d9668b743b4841819ba3d049e0fe54db6867b6",
+      "first_mint_block": 51596708,
+      "first_mint_tx": "0xe64c972b5ceb667f6ee64dcc58c262e15e81b5a1e932054c11a579dca1350a11",
+      "last_transfer_event_block": 137394705,
+      "last_transfer_event_tx": "0xc2456e56cc5f151503c0f93603c8448c3123fe86c6c9aaab889c088b2762b10f",
+      "note": "Ranges returning the 100-result cap were recursively split. This does not prove completeness: a single-block 100-result leaf, a failed leaf, or a short/empty explorer response can still under-count. Do not use these log totals as the minted or holder count unless they agree with contract state.",
+      "head_block_at_log_scan_end": 137781100,
+      "head_block_at_log_scan_start": 137777265,
+      "complete_versus_state": false,
+      "mint_event_gap_versus_currentTokenId": 9555,
+      "authoritative_minted_source": "storage slot 0 _currentTokenId - 1, cross-checked with totalSupply and a complete ownerOf enumeration of ids 1..minted",
+      "limitation": "The Etherscan keyless getLogs API silently caps a window at 100 results and, on some wide windows, returns a shorter or empty set even when later/finer queries disagree. The scan split every 100-result window, but a 9,555-event gap versus contract state remains, so log totals are not used as the minted or holder count. Among the events that were returned: 0 burns and 0 peer-to-peer transfers, which is consistent with soulbound semantics and with every token id 1..143,911 still existing.",
+      "retrieved_only": true,
+      "failed_leaves": [],
+      "capped_single_blocks": []
+    },
+    "log_vs_state": {
+      "mints_match_counter": false,
+      "burns_match_gap": true,
+      "peer_to_peer_transfer_events_retrieved": 0,
+      "valid_from_retrieved_logs": 134356,
+      "holders_sha256_match": false,
+      "authoritative": "state_and_ownerOf_enumeration"
+    },
+    "token_by_index": {
+      "index_0": 1,
+      "index_last": 143911
+    },
+    "enumeration_matches_totalSupply": true,
+    "enumeration_authoritative": true
+  },
+  "verified_human_claim": {
+    "can_claim_unique_verified_humans": false,
+    "reason": "On-chain data counts Soulbound Tokens and holder addresses, not unique natural persons. xHuman's public product documentation describes mintFor as following an off-chain humanity check, one token per address; this snapshot does not independently verify that off-chain process or equate addresses with unique people. Official wording treats the figure as credentials issued, not unique people."
+  },
+  "bscscan_evidence_links": {
+    "proxy": "https://bscscan.com/address/0xE3ec133e29adDfbBA26a412c38ed5De37195156f",
+    "token": "https://bscscan.com/token/0xE3ec133e29adDfbBA26a412c38ed5De37195156f",
+    "read_proxy": "https://bscscan.com/address/0xE3ec133e29adDfbBA26a412c38ed5De37195156f#readProxyContract",
+    "implementation_v6": "https://bscscan.com/address/0x50c9Ec747c468A16011BADf1044B6cD272375dee#code",
+    "creation_tx": "https://bscscan.com/tx/0xd16946115a924e48ffba49a3b6074c60cb9d33d9ed9a1b68f3fd3d677cb69ac2",
+    "creation_block": "https://bscscan.com/block/50094701"
+  },
+  "method": {
+    "read_only": true,
+    "pinned_block_state": "eth_call / eth_getStorageAt / ownerOf enumeration all used the numeric snapshot block tag; 'latest' was never used as a mix-in",
+    "logs": "chunked getLogs of Transfer from the proxy creation block to the snapshot block via Etherscan keyless MCP, splitting any 100-result cap window",
+    "public_rpc_limitation": "Official BSC dataseeds disable eth_getLogs; publicnode serves only ~7.87 million recent blocks of logs (archive token required beyond that). Full-history logs therefore use the explorer MCP, not a public RPC.",
+    "privacy": "The public snapshot contains aggregate counts and a SHA-256 commitment over the sorted holder set. It does not contain holder addresses, token-to-owner maps, or personal data.",
+    "bscscan_token_holder_count": "BscScan token-holder HTML and the tokenholdercount API were not available without a paid explorer key from this environment (site 403; V1 API redirected to Etherscan V2). Unique holders are taken from the complete ownerOf enumeration and, when the log scan finishes, cross-checked against reconstructed log state."
+  },
+  "phrase_guidance": {
+    "exact_snapshot": "At block 137777265 (2026-12-06T22:15:58+08:00 Asia/Taipei), the contract had 143,911 Human SBTs ever minted and 143,911 currently valid, by totalSupply and _currentTokenId.",
+    "supported_140000_wording": "「14 萬個數位身份已發行」is supported only as a conservative, rounded-down description of issued Human SBT credentials (exact ever-minted and currently-valid count at this snapshot: 143,911). Do not say exactly 140,000. Do not say 14 萬 unique verified humans or unique people. Preferred exact phrase: 「截至 2026-12-06T22:15:58+08:00（台北時間），Human SBT 累計鑄造 143,911 枚，目前有效 143,911 枚」。",
+    "not_supported": [
+      "exactly 140,000 SBTs or identities",
+      "140,000 unique verified humans / unique people / 14 萬個已驗證真人",
+      "equating holder addresses with unique natural persons"
+    ]
+  }
+}

@@ -130,6 +130,16 @@ each address's Agent ID registry check (`balanceOf > 0`, and its handle), active
 itself (msg.sender of `bind()`; the contract already enforces `balanceOf > 0` there) and holds an Agent ID; deployer and every past or present owner/signer
 are excluded. State reads are pinned to one evaluation block.
 
+```bash
+# 3. Human SBT issuance (total minted, currently valid, unique holders) — aggregates only, no address list
+python3 evidence/human-sbt/snapshot_human_sbt.py --out evidence/human-sbt/snapshot.json
+```
+
+See [`evidence/human-sbt/METHOD.md`](evidence/human-sbt/METHOD.md) and [`evidence/human-sbt/snapshot.json`](evidence/human-sbt/snapshot.json).
+The script reads the live Human SBT proxy, enumerates `ownerOf` via Multicall3, and scans `Transfer` logs from the
+proxy-creation block. It reports SBT counts, unique holder addresses, and a SHA-256 commitment over the holder set.
+It does **not** claim a unique-person or unique-verified-human count.
+
 ## Develop
 
 ```sh

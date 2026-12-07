@@ -124,11 +124,10 @@ node scripts/binder-stats.mjs --crosscheck --out binder-stats.json     # Node >=
 node --test test/binder-stats.test.mjs                                 # decoder self-test
 ```
 
-`binder-stats.json` lists every `Bound` / `Unbound` transaction (hash, block, time), the unique interacting addresses,
-each address's Agent ID registry check (`balanceOf > 0`, and its handle), active bindings, and the gap to the
+The script prints aggregate counts plus, at runtime, the interacting Agent ID addresses needed to check the
 30-address Innovation Award threshold. An address counts once, only if it sent a successful bind/unbind transaction
 itself (msg.sender of `bind()`; the contract already enforces `balanceOf > 0` there) and holds an Agent ID; deployer and every past or present owner/signer
-are excluded. State reads are pinned to one evaluation block.
+are excluded. State reads are pinned to one evaluation block. **Do not commit `binder-stats.json` or any other file that lists those addresses or binding records** — the public repo keeps the script and method only; regenerate from chain when needed.
 
 ```bash
 # 3. Human SBT issuance (total minted, currently valid, unique holders) — aggregates only, no address list

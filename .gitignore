@@ -4,3 +4,9 @@ broadcast/
 .env
 *.key
 node_modules/
+
+# Local stats / scan dumps. Do not commit raw address lists or binder-stats output.
+binder-stats.json
+*-binder-stats.json
+holders.json
+holders-*.json

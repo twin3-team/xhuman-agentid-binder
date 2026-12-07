@@ -69,7 +69,7 @@ Last retrieved Transfer: block [137394705](https://bscscan.com/block/137394705) 
 - Twin3V6 source: https://bscscan.com/address/0x50c9Ec747c468A16011BADf1044B6cD272375dee#code
 - Creation transaction and block: links above
 
-A BscScan `tokenholdercount` cross-check was not available from this environment (the HTML explorer returns 403; the legacy V1 API redirects to Etherscan V2, and no explorer API key is stored in the project Secret Manager). Unique holders therefore come from the complete on-chain `ownerOf` enumeration.
+A BscScan `tokenholdercount` cross-check was not available from this environment (the HTML explorer returns 403; the legacy V1 API redirects to Etherscan V2). Unique holders therefore come from the complete on-chain `ownerOf` enumeration.
 
 ## How to phrase “140,000”
 

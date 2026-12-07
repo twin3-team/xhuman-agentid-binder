@@ -4,6 +4,9 @@
 //
 //   node scripts/binder-stats.mjs [--rpc URL] [--out stats.json] [--crosscheck] [--threshold 30]
 //
+// Do not commit --out files. They can include interacting addresses, handles, and active binding records.
+// The public repo ships the script only; regenerate aggregates from chain at runtime.
+//
 // Rule (Binance announcement 95f5dbe0ea674a48a739b59e046648bf, Innovation Award eligibility):
 //   "The product must already be live, with at least 30 Agent ID addresses having interacted with the
 //    participating contract(s) during the Submission Period."

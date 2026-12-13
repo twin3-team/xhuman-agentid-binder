@@ -1410,3 +1410,23 @@ test("rpc enforces http(s) URLs fail-closed and redacts secrets across message, 
     }
   );
 });
+
+test("parseArgs rejects duplicate options and rpc accepts null opts", async () => {
+  assert.throws(
+    () => parseArgs(["--contract", ISSUER_1, "--contract", ISSUER_2]),
+    /duplicate option: --contract/
+  );
+  assert.throws(
+    () => parseArgs(["--contract", ISSUER_1, "--rpc", "https://a.example", "--rpc", "https://b.example"]),
+    /duplicate option: --rpc/
+  );
+
+  const res = await rpc(
+    "https://rpc.example",
+    "eth_chainId",
+    [],
+    null,
+    async () => ({ ok: true, json: async () => ({ jsonrpc: "2.0", id: 1, result: "0x38" }) })
+  );
+  assert.equal(res, "0x38");
+});

@@ -1260,3 +1260,99 @@ test("rpc handles null rejections and decodeLog/replayRegistryEvents reject malf
   assert.throws(() => replayRegistryEvents([], { nowSec: Number.NaN }), /nowSec must be a non-negative finite number/);
   assert.throws(() => replayRegistryEvents([], { nowSec: -1 }), /nowSec must be a non-negative finite number/);
 });
+
+test("replayRegistryEvents tracks 2-step ownership, expired/suspended offer acceptability, exact no-op renewal, and multi-epoch rotation", () => {
+  const owner1 = "0x5555555555555555555555555555555555555555";
+  const owner2 = "0x6666666666666666666666666666666666666666";
+  const mkOffer = (tx, bn, id, ctrl, kindCode, validUntil, epoch) => decodeLog({
+    transactionHash: tx, blockNumber: hex(bn), logIndex: "0x0",
+    topics: [TOPIC.EnrollmentOffered, id, addrTopic(ctrl)],
+    data: dataWords(kindCode, validUntil, epoch)
+  }, bn * 10);
+  const mkReg = (tx, bn, id, ctrl, kindCode, validUntil, epoch) => decodeLog({
+    transactionHash: tx, blockNumber: hex(bn), logIndex: "0x0",
+    topics: [TOPIC.Registered, id, addrTopic(ctrl)],
+    data: dataWords(kindCode, validUntil, epoch)
+  }, bn * 10);
+  const mkSusp = (tx, bn, id) => decodeLog({
+    transactionHash: tx, blockNumber: hex(bn), logIndex: "0x0",
+    topics: [TOPIC.Suspended, id], data: "0x"
+  }, bn * 10);
+  const mkRot = (tx, bn, next, epoch) => decodeLog({
+    transactionHash: tx, blockNumber: hex(bn), logIndex: "0x0",
+    topics: [TOPIC.IssuerChanged, addrTopic(next)],
+    data: dataWords(epoch)
+  }, bn * 10);
+  const mkOwnStart = (tx, bn, prev, next) => decodeLog({
+    transactionHash: tx, blockNumber: hex(bn), logIndex: "0x0",
+    topics: [TOPIC.OwnershipTransferStarted, addrTopic(prev), addrTopic(next)],
+    data: "0x"
+  }, bn * 10);
+  const mkOwnDone = (tx, bn, prev, next) => decodeLog({
+    transactionHash: tx, blockNumber: hex(bn), logIndex: "0x0",
+    topics: [TOPIC.OwnershipTransferred, addrTopic(prev), addrTopic(next)],
+    data: "0x"
+  }, bn * 10);
+
+  const idExpiredWithOffer = b32(91);
+  const idSuspWithShorterOffer = b32(92);
+  const idNoopRenewal = b32(93);
+  const idEpoch1Offer = b32(94);
+  const idEpoch2Offer = b32(95);
+  const idEpoch3Offer = b32(96);
+
+  const preTransfer = replayRegistryEvents([
+    mkOwnStart("0xf0", 1, owner1, owner2)
+  ], { nowSec: 100, initialIssuer: ISSUER_1 });
+  assert.equal(preTransfer.state.owner, null);
+  assert.equal(preTransfer.state.pendingOwner, owner2);
+
+  const events = [
+    mkOwnStart("0xf1", 1, owner1, owner2),
+    mkOwnDone("0xf2", 2, owner1, owner2),
+    // Expired record (validUntil=500 <= nowSec=1000) with future renewal offer (validUntil=2000)
+    mkReg("0xf3", 3, idExpiredWithOffer, HUMAN_CTRL, 1, 500, 1),
+    mkOffer("0xf4", 4, idExpiredWithOffer, HUMAN_CTRL, 1, 2000, 1),
+    // Suspended record (validUntil=5000) with shorter reinstatement offer (validUntil=2500 > nowSec=1000)
+    mkReg("0xf5", 5, idSuspWithShorterOffer, ENT_CTRL, 2, 5000, 1),
+    mkSusp("0xf6", 6, idSuspWithShorterOffer),
+    mkOffer("0xf7", 7, idSuspWithShorterOffer, ENT_CTRL, 2, 2500, 1),
+    // Active record (validUntil=3000) with exact equal validUntil=3000 offer (non_extending_renewal)
+    mkReg("0xf8", 8, idNoopRenewal, HUMAN_CTRL, 1, 3000, 1),
+    mkOffer("0xf9", 9, idNoopRenewal, HUMAN_CTRL, 1, 3000, 1),
+    // Multi-epoch issuer rotation: epoch 1 & 2 offers invalidated, epoch 3 offer survives
+    mkOffer("0xfa", 10, idEpoch1Offer, HUMAN_CTRL, 1, 4000, 1),
+    mkRot("0xfb", 11, ISSUER_2, 2),
+    mkOffer("0xfc", 12, idEpoch2Offer, ENT_CTRL, 2, 4000, 2),
+    mkRot("0xfd", 13, ISSUER_1, 3),
+    mkOffer("0xfe", 14, idEpoch3Offer, HUMAN_CTRL, 1, 4000, 3)
+  ];
+
+  // Evaluate before expiry of idExpiredWithOffer? No, evaluate at nowSec=1000 after epoch 3 rotation.
+  // Note: offers at epoch 1 (idExpiredWithOffer, idSuspWithShorterOffer, idNoopRenewal, idEpoch1Offer) were
+  // invalidated by epoch 2 rotation; re-verify with epoch-3 offers for expired/suspended/no-op cases too.
+  const res = replayRegistryEvents([
+    ...events,
+    mkOffer("0xff1", 15, idExpiredWithOffer, HUMAN_CTRL, 1, 2000, 3),
+    mkOffer("0xff2", 16, idSuspWithShorterOffer, ENT_CTRL, 2, 2500, 3),
+    mkOffer("0xff3", 17, idNoopRenewal, HUMAN_CTRL, 1, 3000, 3)
+  ], { nowSec: 1000, initialIssuer: ISSUER_1 });
+
+  assert.equal(res.state.owner, owner2);
+  assert.equal(res.state.pendingOwner, null);
+  assert.equal(res.state.issuer, ISSUER_1);
+  assert.equal(res.state.issuerEpoch, 3);
+  assert.equal(res.counts.issuerRotations, 2);
+  assert.equal(res.counts.expiredRecords, 1);
+  assert.equal(res.counts.suspendedRecords, 1);
+  assert.equal(res.counts.activeRecords, 1);
+  assert.equal(res.counts.pendingAcceptableOffers, 3); // idEpoch3Offer, idExpiredWithOffer, idSuspWithShorterOffer
+  assert.deepEqual(
+    res.pendingAcceptableOffers.map(o => o.id).sort(),
+    [idExpiredWithOffer, idSuspWithShorterOffer, idEpoch3Offer].sort()
+  );
+  assert.equal(res.counts.unacceptableStoredOffers, 1);
+  assert.equal(res.unacceptableOffers[0].id, idNoopRenewal);
+  assert.equal(res.unacceptableOffers[0].invalidReason, "non_extending_renewal");
+  assert.equal(res.diagnostics.silentOfferInvalidationsByReason.issuer_rotated, 5);
+});

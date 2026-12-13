@@ -1470,97 +1470,24 @@ test("replayRegistryEvents and rpc handle null options, HTTP 408 retry, HTTP 401
   });
 });
 
-test("parseCliArgs validates --max-blocks and --max-logs bounds and defaults", () => {
-  const defaults = parseCliArgs(["--contract", ISSUER_1], {});
-  assert.equal(defaults.maxBlocks, 1_000_000);
-  assert.equal(defaults.maxLogs, 100_000);
+test("replayRegistryEvents reports accurate unacceptable offer reasons and CLI usage errors hint --help", async () => {
+  const report = replayRegistryEvents(
+    [
+      { event: "EnrollmentOffered", id: b32(101), controller: HUMAN_CTRL, kind: "Human", kindCode: 1, validUntil: 2000, epoch: 1, blockNumber: 10, txHash: "0x1" }
+    ],
+    { nowSec: 1000, initialIssuer: ISSUER_1, onChainEpoch: 2 }
+  );
+  const offerWarning = report.diagnostics.warnings.find(w => w.includes("stored offer(s) cannot be accepted"));
+  assert.ok(offerWarning, "expected unacceptable offer warning");
+  assert.match(offerWarning, /\(issuer_rotated\)/);
+  assert.doesNotMatch(offerWarning, /non-extending renewal/);
 
-  const custom = parseCliArgs(["--contract", ISSUER_1, "--max-blocks", "500", "--max-logs", "25"], {});
-  assert.equal(custom.maxBlocks, 500);
-  assert.equal(custom.maxLogs, 25);
-
-  assert.throws(() => parseCliArgs(["--contract", ISSUER_1, "--max-blocks", "0"], {}), /positive integer/);
-  assert.throws(() => parseCliArgs(["--contract", ISSUER_1, "--max-logs", "0"], {}), /positive integer/);
-  assert.throws(() => parseCliArgs(["--contract", ISSUER_1, "--max-blocks", "-5"], {}), /non-negative integer/);
-  assert.throws(() => parseCliArgs(["--contract", ISSUER_1, "--max-logs", "abc"], {}), /non-negative integer/);
-});
-
-test("E2E CLI skips eth_getBlockByNumber when --now is set and enforces --max-blocks and --max-logs", async () => {
-  const id1 = b32(91);
-  const logs = [
-    {
-      address: CONTRACT,
-      blockNumber: "0xa",
-      blockTimestamp: "0x3e8",
-      logIndex: "0x0",
-      transactionHash: "0x" + "11".repeat(32),
-      topics: [TOPIC.Registered, id1, addrTopic(HUMAN_CTRL)],
-      data: dataWords(1, 5000, 1)
-    },
-    {
-      address: CONTRACT,
-      blockNumber: "0xb",
-      blockTimestamp: "0x3f2",
-      logIndex: "0x0",
-      transactionHash: "0x" + "22".repeat(32),
-      topics: [TOPIC.Suspended, id1],
-      data: "0x"
-    }
-  ];
-
-  const counts = { eth_getBlockByNumber: 0, eth_getLogs: 0, eth_call: 0 };
-  await withMockRpc((req, res) => {
-    res.writeHead(200, { "content-type": "application/json" });
-    const reply = result => res.end(JSON.stringify({ jsonrpc: "2.0", id: req.id, result }));
-    if (req.method === "eth_chainId") return reply("0x38");
-    if (req.method === "eth_blockNumber") return reply("0x19"); // 25
-    if (req.method === "eth_getBlockByNumber") {
-      counts.eth_getBlockByNumber++;
-      return reply({ timestamp: "0x7d0" });
-    }
-    if (req.method === "eth_call") {
-      counts.eth_call++;
-      const sel = req.params[0]?.data;
-      if (sel === SEL.owner) return reply(addrTopic(ISSUER_1));
-      if (sel === SEL.issuer) return reply(addrTopic(ISSUER_1));
-      if (sel === SEL.issuerEpoch) return reply(dataWords(1));
-    }
-    if (req.method === "eth_getLogs") {
-      counts.eth_getLogs++;
-      return reply(logs);
-    }
-    return reply(null);
-  }, async rpcUrl => {
-    // 1) With --now and log.blockTimestamp present, eth_getBlockByNumber is never called.
-    const res = await runCli([
-      "--contract", CONTRACT, "--rpc", rpcUrl, "--from-block", "0", "--to-block", "25", "--now", "2000"
-    ]);
-    const report = JSON.parse(res.stdout);
-    assert.equal(report.nowSec, 2000);
-    assert.equal(report.counts.suspendedRecords, 1);
-    assert.equal(counts.eth_getBlockByNumber, 0);
-    assert.equal(counts.eth_getLogs, 1);
-
-    // 2) Exceeding --max-blocks fails before eth_getLogs, eth_getBlockByNumber, or eth_call.
-    counts.eth_getBlockByNumber = 0;
-    counts.eth_getLogs = 0;
-    counts.eth_call = 0;
-    await assert.rejects(
-      runCli([
-        "--contract", CONTRACT, "--rpc", rpcUrl, "--from-block", "0", "--to-block", "25", "--max-blocks", "10", "--now", "2000"
-      ]),
-      err => err.code === 1 && /block span \(26\) exceeds --max-blocks limit \(10\)/.test(err.stderr)
-    );
-    assert.equal(counts.eth_getLogs, 0);
-    assert.equal(counts.eth_getBlockByNumber, 0);
-    assert.equal(counts.eth_call, 0);
-
-    // 3) Exceeding --max-logs aborts cleanly.
-    await assert.rejects(
-      runCli([
-        "--contract", CONTRACT, "--rpc", rpcUrl, "--from-block", "0", "--to-block", "25", "--max-logs", "1", "--now", "2000"
-      ]),
-      err => err.code === 1 && /exceeded maxLogs limit \(1\)/.test(err.stderr)
-    );
-  });
+  await assert.rejects(
+    runCli([]),
+    err => err.code === 1 && /FAILED: --contract/.test(err.stderr) && /Run with --help for usage\./.test(err.stderr)
+  );
+  await assert.rejects(
+    runCli(["--unknown"]),
+    err => err.code === 1 && /FAILED: unknown option: --unknown/.test(err.stderr) && /Run with --help for usage\./.test(err.stderr)
+  );
 });

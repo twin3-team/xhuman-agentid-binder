@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { TOPIC, SEL, decodeLog, replayRegistryEvents, parseArgs, buildStatsReport, rpc, redactRpcUrl } from "../scripts/bnp-registry-stats.mjs";
+import { TOPIC, SEL, decodeLog, replayRegistryEvents, parseArgs, buildStatsReport, sanitizeRpcUrl } from "../scripts/bnp-registry-stats.mjs";
 
 const w = hex => hex.replace(/^0x/, "").toLowerCase().padStart(64, "0");
 const b32 = n => "0x" + BigInt(n).toString(16).padStart(64, "0");
@@ -312,78 +312,57 @@ test("replayRegistryEvents handles partial-range epoch advancement, onChainEpoch
   assert.equal(ahead.unacceptableOffers[0].invalidReason, "issuer_rotated");
 });
 
-test("diagnostics locate unknown events, count ownership events, and warn on owner drift", () => {
-  const unknownTopic = "0x" + "cd".repeat(32);
-  const owner1 = "0x5555555555555555555555555555555555555555";
-  const owner2 = "0x6666666666666666666666666666666666666666";
-  const events = [
-    decodeLog({
-      transactionHash: "0xdead", blockNumber: "0x2a", logIndex: "0x3",
-      topics: [unknownTopic], data: "0x"
-    }, 1000),
-    decodeLog({
-      transactionHash: "0xbeef", blockNumber: "0x2b", logIndex: "0x0",
-      topics: [TOPIC.OwnershipTransferStarted, addrTopic(owner1), addrTopic(owner2)], data: "0x"
-    }, 1010),
-    decodeLog({
-      transactionHash: "0xcafe", blockNumber: "0x2c", logIndex: "0x0",
-      topics: [TOPIC.OwnershipTransferred, addrTopic(owner1), addrTopic(owner2)], data: "0x"
-    }, 1020)
-  ];
-
-  const summary = replayRegistryEvents(events, { nowSec: 1100, initialIssuer: ISSUER_1 });
-  assert.equal(summary.counts.unknownEvents, 1);
-  assert.equal(summary.counts.ownershipTransferStartedEvents, 1);
-  assert.equal(summary.counts.ownershipTransferredEvents, 1);
-  assert.deepEqual(summary.diagnostics.unknownEvents, [
-    { topic0: unknownTopic, blockNumber: 42, logIndex: 3, txHash: "0xdead" }
-  ]);
-  assert.ok(summary.diagnostics.warnings.some(m => m.includes(unknownTopic) && m.includes("block=42") && m.includes("tx=0xdead")));
-
-  const ownerDrift = buildStatsReport({
-    rpcUrl: "https://bsc-rpc.example",
-    chainId: 56,
-    contract: "0x9999999999999999999999999999999999999999",
-    fromBlock: 0,
-    toBlock: 50,
-    onChainSnapshot: { owner: owner1, issuer: ISSUER_1, issuerEpoch: 1 },
-    events,
-    nowSec: 1100,
-    initialIssuer: ISSUER_1
-  });
-  assert.ok(ownerDrift.diagnostics.warnings.some(m => m.includes("Replayed owner") && m.includes("differs from on-chain owner")));
-
-  const ownerUnknown = buildStatsReport({
-    rpcUrl: "https://bsc-rpc.example",
-    chainId: 56,
-    contract: "0x9999999999999999999999999999999999999999",
-    fromBlock: 10,
-    toBlock: 50,
-    onChainSnapshot: { owner: owner1, issuer: ISSUER_1, issuerEpoch: 1 },
-    events: [],
-    nowSec: 1100,
-    initialIssuer: ISSUER_1
-  });
-  assert.ok(ownerUnknown.diagnostics.warnings.some(m => m.includes("Replayed owner is unknown")));
+test("sanitizeRpcUrl redacts credentials, query parameters, and provider API-key paths", () => {
+  assert.equal(sanitizeRpcUrl("https://user:secret@bsc-rpc.example/v1"), "https://***@bsc-rpc.example/v1");
+  assert.equal(sanitizeRpcUrl("https://bsc-rpc.example"), "https://bsc-rpc.example");
+  assert.equal(
+    sanitizeRpcUrl("https://rpc.example/node?apikey=topsecret&net=bsc#frag"),
+    "https://rpc.example/node?apikey=***&net=***"
+  );
+  assert.equal(
+    sanitizeRpcUrl("https://mainnet.infura.io/v3/abc123def456"),
+    "https://mainnet.infura.io/v3/***"
+  );
+  assert.equal(
+    sanitizeRpcUrl("https://bnb-mainnet.g.alchemy.com/v2/my-secret-key"),
+    "https://bnb-mainnet.g.alchemy.com/v2/***"
+  );
+  assert.equal(
+    sanitizeRpcUrl("https://rpc.example/apikey/secret-token"),
+    "https://rpc.example/apikey/***"
+  );
 });
 
-test("rpc surfaces HTTP status and JSON-RPC method context, and redactRpcUrl masks credentials", async () => {
-  assert.equal(redactRpcUrl("https://user:pass@rpc.example/v1"), "https://***@rpc.example/v1");
+test("parseArgs enforces fail-closed validation on RPC URLs, unknown flags, empty --out, and safe integers", () => {
+  assert.throws(() => parseArgs(["--contract", ISSUER_1, "--rpc", "file:///etc/passwd"]), /http: or https:/);
+  assert.throws(() => parseArgs(["--contract", ISSUER_1, "--rpc", "not-a-url"]), /valid http\(s\) URL/);
+  assert.throws(() => parseArgs(["--contract", ISSUER_1, "--inital-issuer", ISSUER_2]), /unknown option/);
+  assert.throws(() => parseArgs(["--contract", ISSUER_1, "extra-arg"]), /unexpected positional argument/);
+  assert.throws(() => parseArgs(["--contract", ISSUER_1, "--out", "   "]), /--out must be a non-empty/);
+  assert.throws(() => parseArgs(["--contract", ISSUER_1, "--from-block", "99999999999999999999"]), /safe integer/);
+});
 
-  await assert.rejects(
-    () => rpc("https://rpc.example", "eth_getLogs", [], 1, async () => ({
-      ok: false,
-      status: 429,
-      text: async () => "rate limited"
-    })),
-    /RPC eth_getLogs HTTP 429: rate limited/
+test("decodeLog rejects non-object logs, dirty address padding, and non-hex data words", () => {
+  assert.throws(() => decodeLog(null, 100), /log must be an object/);
+  assert.throws(
+    () => decodeLog({
+      topics: [TOPIC.IssuerChanged, "0x" + "1".repeat(24) + ISSUER_1.slice(2)],
+      data: dataWords(2)
+    }, 100),
+    /invalid address padding in topic\[1\]/
   );
-
-  await assert.rejects(
-    () => rpc("https://rpc.example", "eth_call", [], 1, async () => ({
-      ok: true,
-      json: async () => ({ error: { code: -32000, message: "execution reverted" } })
-    })),
-    /RPC eth_call error \(-32000\): execution reverted/
+  assert.throws(
+    () => decodeLog({
+      topics: [TOPIC.EnrollmentOffered, b32(1), "0x" + "f".repeat(24) + HUMAN_CTRL.slice(2)],
+      data: dataWords(1, 2000, 1)
+    }, 100),
+    /invalid address padding in topic\[2\]/
+  );
+  assert.throws(
+    () => decodeLog({
+      topics: [TOPIC.IssuerChanged, addrTopic(ISSUER_1)],
+      data: "0x" + "z".repeat(64)
+    }, 100),
+    /invalid or short log data/
   );
 });

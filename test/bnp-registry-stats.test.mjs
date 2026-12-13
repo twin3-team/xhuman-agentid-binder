@@ -1634,3 +1634,38 @@ test("exported APIs enforce fail-closed interface contracts for arguments, optio
   await assert.rejects(() => mapWithConcurrency([1], Number.NaN, async x => x), /concurrency limit must be a positive integer/);
   await assert.rejects(() => mapWithConcurrency([1], 1, null), /worker callback must be a function/);
 });
+
+test("CLI replays registration and suspension across the 10,000-block scan boundary", async () => {
+  const id = b32(121);
+  const base = { address: CONTRACT, logIndex: "0x0" };
+  const logs = [
+    { ...base, blockNumber: hex(10006), blockTimestamp: hex(1000),
+      topics: [TOPIC.Registered, id, addrTopic(HUMAN_CTRL)], data: dataWords(1, 5000, 1) },
+    { ...base, blockNumber: hex(10007), topics: [TOPIC.Suspended, id], data: "0x" }
+  ];
+  const ranges = [];
+  await withMockRpc(({ method, params, id }, res) => {
+    const reply = result => res.end(JSON.stringify({ jsonrpc: "2.0", id, result }));
+    if (method === "eth_chainId") return reply("0x38");
+    if (method === "eth_blockNumber") return reply(hex(10007));
+    if (method === "eth_getBlockByNumber") return reply({ timestamp: hex(1001) });
+    if (method === "eth_call") return reply(params[0].data === SEL.issuerEpoch ? b32(1) : addrTopic(ISSUER_1));
+    if (method === "eth_getLogs") {
+      const from = Number(params[0].fromBlock);
+      const to = Number(params[0].toBlock);
+      ranges.push([from, to]);
+      return reply(logs.filter(log => from <= Number(log.blockNumber) && Number(log.blockNumber) <= to));
+    }
+    return reply(null);
+  }, async url => {
+    const { stdout } = await runCli(["--contract", CONTRACT, "--rpc", url, "--from-block", "7"]);
+    const report = JSON.parse(stdout);
+    // Check requests too, since replay deduplication would hide overlapping windows.
+    assert.deepEqual(ranges, [[7, 10006], [10007, 10007]]);
+    assert.deepEqual(report.scannedBlocks, { from: 7, to: 10007 });
+    assert.equal(report.counts.totalEvents, 2);
+    assert.equal(report.counts.registeredEvents, 1);
+    assert.equal(report.counts.suspendedRecords, 1);
+    assert.equal(report.counts.activeRecords, 0);
+  });
+});

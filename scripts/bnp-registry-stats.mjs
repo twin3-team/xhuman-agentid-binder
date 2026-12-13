@@ -311,7 +311,12 @@ export function parseArgs(argv = process.argv.slice(2), env = process.env) {
 
   const fromBlock = nonNegInt("--from-block", take("--from-block", "0"));
   const toArg = take("--to-block", "latest");
-  if (toArg !== "latest") nonNegInt("--to-block", toArg);
+  if (toArg !== "latest") {
+    const toBlockNum = nonNegInt("--to-block", toArg);
+    if (fromBlock > toBlockNum) {
+      throw new Error(`--from-block (${fromBlock}) must be <= --to-block (${toBlockNum})`);
+    }
+  }
 
   const nowRaw = take("--now", null);
   const nowSec = nowRaw !== null ? nonNegInt("--now", nowRaw) : null;
@@ -346,9 +351,10 @@ export function buildStatsReport({
     initialIssuer ?? (onChainSnapshot.issuerEpoch === 1 ? onChainSnapshot.issuer : null);
   const summary = replayRegistryEvents(events, { nowSec, initialIssuer: effectiveInitialIssuer });
 
-  if (summary.state.issuer !== null && summary.state.issuer !== onChainSnapshot.issuer) {
+  const snapshotIssuer = onChainSnapshot.issuer ? onChainSnapshot.issuer.toLowerCase() : null;
+  if (summary.state.issuer !== null && snapshotIssuer !== null && summary.state.issuer !== snapshotIssuer) {
     summary.diagnostics.warnings.push(
-      `Replayed issuer (${summary.state.issuer}) differs from on-chain issuer (${onChainSnapshot.issuer}); check --from-block.`
+      `Replayed issuer (${summary.state.issuer}) differs from on-chain issuer (${snapshotIssuer}); check --from-block.`
     );
   }
   if (summary.state.issuerEpoch !== onChainSnapshot.issuerEpoch) {

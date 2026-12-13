@@ -908,6 +908,24 @@ test("mapWithConcurrency bounds in-flight workers and preserves order", async ()
   assert.ok(maxInFlight <= 2 && maxInFlight >= 1);
 });
 
+test("mapWithConcurrency stops scheduling queued lookups after a worker fails", async () => {
+  const started = [];
+  const failure = new Error("block unavailable");
+  let finishLookup;
+  const inFlight = new Promise(resolve => { finishLookup = resolve; });
+  const batch = mapWithConcurrency([10, 20, 30, 40], 2, async bn => {
+    started.push(bn);
+    if (bn === 10) throw failure;
+    if (bn === 20) await inFlight;
+  });
+
+  await assert.rejects(batch, err => err === failure);
+  finishLookup();
+  // Let the other worker resume and attempt to take another item.
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(started, [10, 20]);
+});
+
 test("E2E CLI caches block timestamps, reuses toBlock & log.blockTimestamp, and fails fast on non-range errors", async () => {
   const contract = "0x9999999999999999999999999999999999999999";
   const owner = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";

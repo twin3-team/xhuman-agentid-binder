@@ -649,10 +649,17 @@ export async function mapWithConcurrency(items, limit, fn) {
   const concurrency = Math.max(1, Math.min(limit, items.length || 1));
   const results = new Array(items.length);
   let next = 0;
+  let failed = false;
   const worker = async () => {
-    while (next < items.length) {
+    while (!failed && next < items.length) {
       const idx = next++;
-      results[idx] = await fn(items[idx], idx);
+      try {
+        results[idx] = await fn(items[idx], idx);
+      } catch (err) {
+        // Promise.all rejects immediately, but other workers may still be in flight.
+        failed = true;
+        throw err;
+      }
     }
   };
   await Promise.all(Array.from({ length: concurrency }, worker));

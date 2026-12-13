@@ -303,31 +303,47 @@ export function sanitizeRpcUrl(rawUrl) {
   }
 }
 
-async function rpc(rpcUrl, method, params, tries = 4) {
+export async function rpc(rpcUrl, method, params, opts = {}) {
+  const { tries = 4, timeoutMs = RPC_TIMEOUT_MS, backoffMs = 400 } =
+    typeof opts === "number" ? { tries: opts } : opts;
+
   for (let a = 0; ; a++) {
     try {
       const res = await fetch(rpcUrl, {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ jsonrpc: "2.0", id: ++rpcId, method, params }),
-        signal: AbortSignal.timeout(RPC_TIMEOUT_MS)
+        signal: AbortSignal.timeout(timeoutMs)
       });
       if (!res.ok) {
-        const noRetry = res.status >= 400 && res.status < 500 && res.status !== 429;
-        throw Object.assign(new Error(`RPC HTTP ${res.status}`), { httpStatus: res.status, noRetry });
+        const nonRetryable = res.status >= 400 && res.status < 500 && res.status !== 429;
+        throw Object.assign(new Error(`RPC HTTP ${res.status} for ${method}`), {
+          httpStatus: res.status,
+          nonRetryable
+        });
       }
       const j = await res.json();
-      if (!j || typeof j !== "object") throw new Error("invalid JSON-RPC response");
-      if (j.error) throw Object.assign(new Error(j.error.message), { rpcError: j.error });
+      if (!j || typeof j !== "object") {
+        throw new Error(`Invalid JSON-RPC response for ${method}`);
+      }
+      if (j.error) {
+        throw Object.assign(new Error(j.error.message || `RPC error ${j.error.code}`), { rpcError: j.error });
+      }
+      if (j.result === undefined) {
+        throw new Error(`Missing JSON-RPC result for ${method}`);
+      }
       return j.result;
     } catch (e) {
-      if (e.rpcError || e.noRetry || a >= tries - 1) {
-        if (typeof e?.message === "string" && rpcUrl && e.message.includes(rpcUrl)) {
-          e.message = e.message.split(rpcUrl).join(sanitizeRpcUrl(rpcUrl));
+      if (e.rpcError || e.nonRetryable || a >= tries - 1) {
+        const err = (e.name === "TimeoutError" || e.name === "AbortError")
+          ? new Error(`RPC timeout after ${timeoutMs}ms for ${method}`, { cause: e })
+          : e;
+        if (typeof err?.message === "string" && rpcUrl && err.message.includes(rpcUrl)) {
+          err.message = err.message.split(rpcUrl).join(sanitizeRpcUrl(rpcUrl));
         }
-        throw e;
+        throw err;
       }
-      await new Promise(r => setTimeout(r, 400 * 2 ** a));
+      await new Promise(r => setTimeout(r, backoffMs * 2 ** a));
     }
   }
 }
@@ -360,18 +376,22 @@ export async function mapWithConcurrency(items, limit, fn) {
   return results;
 }
 
-export async function getLogsAdaptive(rpcUrl, contract, from, to, out, { maxLogs = DEFAULT_MAX_LOGS, rpcFn = rpc } = {}) {
+export async function getLogsAdaptive(rpcUrl, contract, from, to, out, opts = {}) {
+  const { maxLogs = DEFAULT_MAX_LOGS, rpcFn = rpc, ...rpcOpts } = opts ?? {};
   try {
-    const logs = await rpcFn(rpcUrl, "eth_getLogs", [{ address: contract, fromBlock: hex(from), toBlock: hex(to) }]);
+    const logs = await rpcFn(rpcUrl, "eth_getLogs", [{ address: contract, fromBlock: hex(from), toBlock: hex(to) }], rpcOpts);
+    if (!Array.isArray(logs)) {
+      throw Object.assign(new Error("eth_getLogs returned non-array result"), { nonRetryable: true });
+    }
     if (out.length + logs.length > maxLogs) {
-      throw new Error(`eth_getLogs exceeded maxLogs limit (${maxLogs})`);
+      throw Object.assign(new Error(`eth_getLogs exceeded maxLogs limit (${maxLogs})`), { nonRetryable: true });
     }
     out.push(...logs);
   } catch (e) {
-    if (to <= from || !isRangeLimitError(e)) throw e;
+    if (e.nonRetryable || to <= from || !isRangeLimitError(e)) throw e;
     const mid = Math.floor((from + to) / 2);
-    await getLogsAdaptive(rpcUrl, contract, from, mid, out, { maxLogs, rpcFn });
-    await getLogsAdaptive(rpcUrl, contract, mid + 1, to, out, { maxLogs, rpcFn });
+    await getLogsAdaptive(rpcUrl, contract, from, mid, out, opts);
+    await getLogsAdaptive(rpcUrl, contract, mid + 1, to, out, opts);
   }
 }
 
@@ -500,6 +520,22 @@ export function buildStatsReport({
   };
 }
 
+const requireWordResult = (res, label, contract) => {
+  if (typeof res !== "string" || !/^0x[0-9a-fA-F]{64}$/.test(res)) {
+    throw new Error(
+      `eth_call ${label} returned empty or invalid word (${String(res)}); verify --contract ${contract} is a deployed BusinessNetworkRegistry`
+    );
+  }
+  return res;
+};
+
+const requireBlock = (block, blockTag) => {
+  if (!block || typeof block !== "object" || block.timestamp == null) {
+    throw new Error(`eth_getBlockByNumber(${blockTag}) returned null or missing timestamp`);
+  }
+  return block;
+};
+
 async function main() {
   const opts = parseArgs();
   if (opts.help) {
@@ -513,17 +549,17 @@ async function main() {
   if (opts.fromBlock > toBlock) {
     throw new Error(`--from-block (${opts.fromBlock}) exceeds target block (${toBlock})`);
   }
-  const latestBlock = await rpc(opts.rpcUrl, "eth_getBlockByNumber", [hex(toBlock), false]);
-  if (!latestBlock || !latestBlock.timestamp) {
-    throw new Error(`target block ${toBlock} not found`);
-  }
+  const latestBlock = requireBlock(
+    await rpc(opts.rpcUrl, "eth_getBlockByNumber", [hex(toBlock), false]),
+    toBlock
+  );
   const nowSec = opts.nowSec ?? num(latestBlock.timestamp);
 
   const call = (sel, blockTag = hex(toBlock)) => rpc(opts.rpcUrl, "eth_call", [{ to: opts.contract, data: sel }, blockTag]);
   const [onChainOwner, onChainIssuer, onChainEpoch] = await Promise.all([
-    call(SEL.owner).then(addr),
-    call(SEL.issuer).then(addr),
-    call(SEL.issuerEpoch).then(num)
+    call(SEL.owner).then(r => addr(requireWordResult(r, "owner()", opts.contract))),
+    call(SEL.issuer).then(r => addr(requireWordResult(r, "issuer()", opts.contract))),
+    call(SEL.issuerEpoch).then(r => num(requireWordResult(r, "issuerEpoch()", opts.contract)))
   ]);
 
   const raw = [];
@@ -546,8 +582,10 @@ async function main() {
     }
   }
   await mapWithConcurrency(missingBlocks, DEFAULT_BLOCK_CONCURRENCY, async (bn) => {
-    const blk = await rpc(opts.rpcUrl, "eth_getBlockByNumber", [hex(bn), false]);
-    if (!blk || !blk.timestamp) throw new Error(`block ${bn} not found`);
+    const blk = requireBlock(
+      await rpc(opts.rpcUrl, "eth_getBlockByNumber", [hex(bn), false]),
+      bn
+    );
     blockTime[bn] = num(blk.timestamp);
   });
   const events = keyed.map(({ l, bn }) => decodeLog(l, blockTime[bn], null));

@@ -2,9 +2,12 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
 import { execFile } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { TOPIC, SEL, decodeLog, replayRegistryEvents, parseArgs, buildStatsReport, sanitizeRpcUrl, isRangeLimitError, mapWithConcurrency, getLogsAdaptive } from "../scripts/bnp-registry-stats.mjs";
+import { TOPIC, SEL, decodeLog, replayRegistryEvents, sanitizeRpcUrl, parseArgs, buildStatsReport, rpc, getLogsAdaptive, isRangeLimitError, mapWithConcurrency } from "../scripts/bnp-registry-stats.mjs";
 
 const execFileAsync = promisify(execFile);
 const SCRIPT_PATH = fileURLToPath(new URL("../scripts/bnp-registry-stats.mjs", import.meta.url));
@@ -317,6 +320,180 @@ test("replayRegistryEvents handles partial-range epoch advancement, onChainEpoch
   assert.equal(ahead.counts.pendingAcceptableOffers, 0);
   assert.equal(ahead.counts.unacceptableStoredOffers, 1);
   assert.equal(ahead.unacceptableOffers[0].invalidReason, "issuer_rotated");
+});
+
+const withMockRpc = async (handler, fn) => {
+  const server = http.createServer((req, res) => {
+    let body = "";
+    req.on("data", c => { body += c; });
+    req.on("end", () => {
+      const payload = body ? JSON.parse(body) : {};
+      handler(payload, res);
+    });
+  });
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  try {
+    return await fn(`http://127.0.0.1:${port}`);
+  } finally {
+    server.close();
+  }
+};
+
+test("rpc retries transient HTTP 503, fails fast on 403, times out on hang, and rejects missing result", async () => {
+  // 1) Transient 503 recovers on 2nd attempt
+  let attempts503 = 0;
+  await withMockRpc((req, res) => {
+    attempts503++;
+    if (attempts503 === 1) {
+      res.writeHead(503, { "content-type": "text/plain" });
+      return res.end("upstream unavailable");
+    }
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: "0x38" }));
+  }, async url => {
+    const out = await rpc(url, "eth_chainId", [], { tries: 3, backoffMs: 5, timeoutMs: 2000 });
+    assert.equal(out, "0x38");
+    assert.equal(attempts503, 2);
+  });
+
+  // 2) 403 Forbidden fails immediately without retrying
+  let attempts403 = 0;
+  await withMockRpc((_req, res) => {
+    attempts403++;
+    res.writeHead(403, { "content-type": "text/plain" });
+    res.end("forbidden");
+  }, async url => {
+    await assert.rejects(
+      () => rpc(url, "eth_chainId", [], { tries: 4, backoffMs: 5, timeoutMs: 2000 }),
+      /RPC HTTP 403 for eth_chainId/
+    );
+    assert.equal(attempts403, 1);
+  });
+
+  // 3) Timeout aborts hung request
+  const timers = [];
+  await withMockRpc((_req, res) => {
+    timers.push(setTimeout(() => { if (!res.writableEnded) res.end(); }, 500));
+  }, async url => {
+    await assert.rejects(
+      () => rpc(url, "eth_blockNumber", [], { tries: 1, backoffMs: 5, timeoutMs: 40 }),
+      /RPC timeout after 40ms for eth_blockNumber/
+    );
+  });
+  for (const t of timers) clearTimeout(t);
+
+  // 4) Missing JSON-RPC result throws clear error
+  await withMockRpc((req, res) => {
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ jsonrpc: "2.0", id: req.id }));
+  }, async url => {
+    await assert.rejects(
+      () => rpc(url, "eth_chainId", [], { tries: 1, backoffMs: 5, timeoutMs: 2000 }),
+      /Missing JSON-RPC result for eth_chainId/
+    );
+  });
+});
+
+test("getLogsAdaptive bisects range errors and fails fast on 403 or non-array result", async () => {
+  // 1) Bisects when range > 5 and recovers all logs
+  let calls = 0;
+  await withMockRpc((req, res) => {
+    calls++;
+    const from = Number(BigInt(req.params[0].fromBlock));
+    const to = Number(BigInt(req.params[0].toBlock));
+    res.writeHead(200, { "content-type": "application/json" });
+    if (to - from > 5) {
+      return res.end(JSON.stringify({ jsonrpc: "2.0", id: req.id, error: { code: -32005, message: "range too wide" } }));
+    }
+    const items = from <= 7 && 7 <= to
+      ? [{ transactionHash: "0x01", blockNumber: "0x7", logIndex: "0x0", topics: [], data: "0x" }]
+      : [];
+    res.end(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: items }));
+  }, async url => {
+    const out = [];
+    await getLogsAdaptive(url, ISSUER_1, 0, 10, out, { tries: 1, backoffMs: 5, timeoutMs: 2000 });
+    assert.equal(out.length, 1);
+    assert.equal(out[0].blockNumber, "0x7");
+    assert.equal(calls, 3);
+  });
+
+  // 2) HTTP 403 does not bisect 0..1000 down to single blocks
+  let forbiddenCalls = 0;
+  await withMockRpc((_req, res) => {
+    forbiddenCalls++;
+    res.writeHead(403, { "content-type": "text/plain" });
+    res.end("forbidden");
+  }, async url => {
+    await assert.rejects(
+      () => getLogsAdaptive(url, ISSUER_1, 0, 1000, [], { tries: 2, backoffMs: 5, timeoutMs: 2000 }),
+      /RPC HTTP 403/
+    );
+    assert.equal(forbiddenCalls, 1);
+  });
+
+  // 3) Non-array result does not bisect
+  let nullCalls = 0;
+  await withMockRpc((req, res) => {
+    nullCalls++;
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: null }));
+  }, async url => {
+    await assert.rejects(
+      () => getLogsAdaptive(url, ISSUER_1, 0, 1000, [], { tries: 1, backoffMs: 5, timeoutMs: 2000 }),
+      /non-array result/
+    );
+    assert.equal(nullCalls, 1);
+  });
+});
+
+test("CLI fails cleanly on empty eth_call (0x) and null block responses", async () => {
+  // 1) Null block from eth_getBlockByNumber
+  await withMockRpc((req, res) => {
+    res.writeHead(200, { "content-type": "application/json" });
+    if (req.method === "eth_chainId") return res.end(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: "0x38" }));
+    if (req.method === "eth_blockNumber") return res.end(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: "0x5" }));
+    if (req.method === "eth_getBlockByNumber") return res.end(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: null }));
+    res.end(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: "0x" }));
+  }, async url => {
+    try {
+      await execFileAsync(process.execPath, [
+        "scripts/bnp-registry-stats.mjs",
+        "--contract", ISSUER_1,
+        "--rpc", url,
+        "--from-block", "0",
+        "--to-block", "5"
+      ]);
+      assert.fail("expected CLI to fail");
+    } catch (err) {
+      assert.equal(err.code, 1);
+      assert.match(err.stderr, /returned null or missing timestamp/);
+    }
+  });
+
+  // 2) Empty eth_call ("0x") for non-contract address
+  await withMockRpc((req, res) => {
+    res.writeHead(200, { "content-type": "application/json" });
+    if (req.method === "eth_chainId") return res.end(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: "0x38" }));
+    if (req.method === "eth_blockNumber") return res.end(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: "0x5" }));
+    if (req.method === "eth_getBlockByNumber") return res.end(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: { timestamp: "0x64" } }));
+    if (req.method === "eth_call") return res.end(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: "0x" }));
+    res.end(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: [] }));
+  }, async url => {
+    try {
+      await execFileAsync(process.execPath, [
+        "scripts/bnp-registry-stats.mjs",
+        "--contract", ISSUER_1,
+        "--rpc", url,
+        "--from-block", "0",
+        "--to-block", "5"
+      ]);
+      assert.fail("expected CLI to fail");
+    } catch (err) {
+      assert.equal(err.code, 1);
+      assert.match(err.stderr, /eth_call .* returned empty or invalid word/);
+    }
+  });
 });
 
 test("sanitizeRpcUrl redacts credentials, query parameters, and provider API-key paths", () => {

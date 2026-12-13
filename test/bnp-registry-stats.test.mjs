@@ -1130,3 +1130,68 @@ test("CLI enforces fail-closed validation on unknown flags, reorged logs, mismat
     );
   });
 });
+
+test("replayRegistryEvents covers suspended-to-revoked, Registered epoch advancement, strict renewal, and expiry boundaries", () => {
+  const mkOffer = (tx, bn, id, ctrl, kindCode, validUntil, epoch) => decodeLog({
+    transactionHash: tx, blockNumber: hex(bn), logIndex: "0x0",
+    topics: [TOPIC.EnrollmentOffered, id, addrTopic(ctrl)],
+    data: dataWords(kindCode, validUntil, epoch)
+  }, bn * 10);
+  const mkReg = (tx, bn, id, ctrl, kindCode, validUntil, epoch) => decodeLog({
+    transactionHash: tx, blockNumber: hex(bn), logIndex: "0x0",
+    topics: [TOPIC.Registered, id, addrTopic(ctrl)],
+    data: dataWords(kindCode, validUntil, epoch)
+  }, bn * 10);
+  const mkSusp = (tx, bn, id) => decodeLog({
+    transactionHash: tx, blockNumber: hex(bn), logIndex: "0x0",
+    topics: [TOPIC.Suspended, id], data: "0x"
+  }, bn * 10);
+  const mkRev = (tx, bn, id) => decodeLog({
+    transactionHash: tx, blockNumber: hex(bn), logIndex: "0x0",
+    topics: [TOPIC.Revoked, id], data: "0x"
+  }, bn * 10);
+
+  const idSuspRev = b32(81);
+  const idRenew = b32(82);
+  const idExactBoundary = b32(83);
+  const idStaleOffer = b32(84);
+  const idPartialReg = b32(85);
+  const idOfferBoundary = b32(86);
+
+  const events = [
+    // 1) suspended -> revoked clears suspended flag and counts only as revoked
+    mkReg("0xe1", 1, idSuspRev, HUMAN_CTRL, 1, 5000, 1),
+    mkSusp("0xe2", 2, idSuspRev),
+    mkRev("0xe3", 3, idSuspRev),
+    // 2) active record extended via strictly greater validUntil
+    mkReg("0xe4", 4, idRenew, ENT_CTRL, 2, 2000, 1),
+    mkOffer("0xe5", 5, idRenew, ENT_CTRL, 2, 4000, 1),
+    mkReg("0xe6", 6, idRenew, ENT_CTRL, 2, 4000, 1),
+    // 3) exact validUntil === nowSec boundary for Record
+    mkReg("0xe7", 7, idExactBoundary, HUMAN_CTRL, 1, 1000, 1),
+    // 4) Registered without prior EnrollmentOffered in slice advances epoch and drops stale offer
+    mkOffer("0xe9", 8, idStaleOffer, HUMAN_CTRL, 1, 5000, 1),
+    mkReg("0xea", 9, idPartialReg, ENT_CTRL, 2, 5000, 2),
+    // 5) exact validUntil === nowSec boundary for Offer (in current epoch 2)
+    mkOffer("0xe8", 10, idOfferBoundary, HUMAN_CTRL, 1, 1000, 2)
+  ];
+
+  const at999 = replayRegistryEvents(events, { nowSec: 999, initialIssuer: ISSUER_1 });
+  assert.equal(at999.state.issuerEpoch, 2);
+  assert.equal(at999.counts.suspendedRecords, 0);
+  assert.equal(at999.counts.revokedRecords, 1);
+  assert.equal(at999.counts.activeRecords, 3); // idRenew, idExactBoundary, idPartialReg
+  assert.equal(at999.counts.pendingAcceptableOffers, 1); // idOfferBoundary
+  assert.equal(at999.diagnostics.silentOfferInvalidationsByReason.issuer_rotated, 1); // idStaleOffer
+  const suspRevRec = at999.records.find(r => r.id === idSuspRev);
+  assert.equal(suspRevRec.revoked, true);
+  assert.equal(suspRevRec.suspended, false);
+  const renewRec = at999.records.find(r => r.id === idRenew);
+  assert.equal(renewRec.validUntil, 4000);
+
+  const at1000 = replayRegistryEvents(events, { nowSec: 1000, initialIssuer: ISSUER_1 });
+  assert.equal(at1000.counts.activeRecords, 2); // idRenew, idPartialReg (idExactBoundary expired at ==)
+  assert.equal(at1000.counts.expiredRecords, 1);
+  assert.equal(at1000.counts.pendingAcceptableOffers, 0);
+  assert.equal(at1000.diagnostics.silentOfferInvalidationsByReason.expired, 1); // idOfferBoundary
+});

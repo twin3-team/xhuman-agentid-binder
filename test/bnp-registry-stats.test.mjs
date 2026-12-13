@@ -1,0 +1,178 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { TOPIC, SEL, decodeLog, replayRegistryEvents } from "../scripts/bnp-registry-stats.mjs";
+
+const w = hex => hex.replace(/^0x/, "").toLowerCase().padStart(64, "0");
+const b32 = n => "0x" + BigInt(n).toString(16).padStart(64, "0");
+const addrTopic = a => "0x" + w(a);
+const dataWords = (...vals) => "0x" + vals.map(v => BigInt(v).toString(16).padStart(64, "0")).join("");
+
+const ISSUER_1 = "0x1111111111111111111111111111111111111111";
+const ISSUER_2 = "0x2222222222222222222222222222222222222222";
+const HUMAN_CTRL = "0x3333333333333333333333333333333333333333";
+const ENT_CTRL = "0x4444444444444444444444444444444444444444";
+
+test("pins BusinessNetworkRegistry topics and selectors", () => {
+  assert.deepEqual(TOPIC, {
+    IssuerChanged: "0x272f61645a658e3956eb68b87fd88beff75dfc0d6ab608e4ddee3d3ed6a0af81",
+    EnrollmentOffered: "0x63b0f2a95c5cdb16e467de2f31b266f27ebe7aff5978229477996b86b075c265",
+    Registered: "0x588e2e1986db0510c529f405f103e1b993e72e07467df23bffbb751468d45db9",
+    Revoked: "0xe5af7daed5ab2a2dc5f98d53619f05089c0c14d11a6621f6b906a2366c9a7ab3",
+    Suspended: "0x5cc1ddb624837dd7db35ce0d5c9a7f3596ffe54b069c67fea6d9e39de2bcab78",
+    OwnershipTransferred: "0x8be0079c531659141344cd1fd0a4f28419497f9722a3daafe3b4186f6b6457e0",
+    OwnershipTransferStarted: "0x38d16b8cac22d99fc7c124b9cd0de2d3fa1faef420bfe791d8c362d765e22700"
+  });
+  assert.deepEqual(SEL, {
+    owner: "0x8da5cb5b",
+    pendingOwner: "0xe30c3978",
+    issuer: "0x1d143848",
+    issuerEpoch: "0x91cb6a23",
+    isActive: "0x5c36901c",
+    offers: "0x474d3ff0",
+    records: "0x01e64725"
+  });
+});
+
+test("decodes all BusinessNetworkRegistry events and unknown logs", () => {
+  const idH = b32(100);
+  const offered = decodeLog({
+    transactionHash: "0x01", blockNumber: "0xa", logIndex: "0x0",
+    topics: [TOPIC.EnrollmentOffered, idH, addrTopic(HUMAN_CTRL)],
+    data: dataWords(1, 2000, 1)
+  }, 1000, ISSUER_1);
+  assert.equal(offered.event, "EnrollmentOffered");
+  assert.equal(offered.id, idH);
+  assert.equal(offered.controller, HUMAN_CTRL);
+  assert.equal(offered.kind, "Human");
+  assert.equal(offered.validUntil, 2000);
+  assert.equal(offered.epoch, 1);
+
+  const registered = decodeLog({
+    transactionHash: "0x02", blockNumber: "0xb", logIndex: "0x1",
+    topics: [TOPIC.Registered, idH, addrTopic(ENT_CTRL)],
+    data: dataWords(2, 3000, 1)
+  }, 1100, ENT_CTRL);
+  assert.equal(registered.event, "Registered");
+  assert.equal(registered.kind, "Enterprise");
+  assert.equal(registered.validUntil, 3000);
+
+  const rotated = decodeLog({
+    transactionHash: "0x03", blockNumber: "0xc", logIndex: "0x0",
+    topics: [TOPIC.IssuerChanged, addrTopic(ISSUER_2)],
+    data: dataWords(2)
+  }, 1200, ISSUER_1);
+  assert.equal(rotated.event, "IssuerChanged");
+  assert.equal(rotated.issuer, ISSUER_2);
+  assert.equal(rotated.epoch, 2);
+
+  const suspended = decodeLog({
+    transactionHash: "0x04", blockNumber: "0xd", logIndex: "0x0",
+    topics: [TOPIC.Suspended, idH],
+    data: "0x"
+  }, 1300, ISSUER_2);
+  assert.equal(suspended.event, "Suspended");
+  assert.equal(suspended.id, idH);
+
+  const revoked = decodeLog({
+    transactionHash: "0x05", blockNumber: "0xe", logIndex: "0x0",
+    topics: [TOPIC.Revoked, idH],
+    data: "0x"
+  }, 1400, HUMAN_CTRL);
+  assert.equal(revoked.event, "Revoked");
+  assert.equal(revoked.id, idH);
+
+  const unknown = decodeLog({
+    transactionHash: "0x06", blockNumber: "0xf", logIndex: "0x0",
+    topics: ["0x" + "ab".repeat(32)],
+    data: "0x"
+  }, 1500, null);
+  assert.equal(unknown.event, "Unknown");
+  assert.equal(unknown.topic0, "0x" + "ab".repeat(32));
+});
+
+test("replays rules, flags missing initial issuer, and classifies silent offer invalidations", () => {
+  const id1 = b32(1); // active Human, then gets non-extending renewal offer
+  const id2 = b32(2); // active Enterprise, then expires silently by nowSec
+  const id3 = b32(3); // offered in epoch 1, silently invalidated by IssuerChanged
+  const id4 = b32(4); // offered, replaced, registered, suspended (with pending offer), reinstated
+  const id5 = b32(5); // registered, offered renewal, then revoked (deletes pending offer)
+  const id6 = b32(6); // offered, never accepted, expired by nowSec
+
+  const mkOffer = (tx, bn, id, ctrl, kindCode, validUntil, epoch) => decodeLog({
+    transactionHash: tx, blockNumber: hex(bn), logIndex: "0x0",
+    topics: [TOPIC.EnrollmentOffered, id, addrTopic(ctrl)],
+    data: dataWords(kindCode, validUntil, epoch)
+  }, bn * 10);
+  const mkReg = (tx, bn, id, ctrl, kindCode, validUntil, epoch) => decodeLog({
+    transactionHash: tx, blockNumber: hex(bn), logIndex: "0x0",
+    topics: [TOPIC.Registered, id, addrTopic(ctrl)],
+    data: dataWords(kindCode, validUntil, epoch)
+  }, bn * 10);
+  const mkRot = (tx, bn, next, epoch) => decodeLog({
+    transactionHash: tx, blockNumber: hex(bn), logIndex: "0x0",
+    topics: [TOPIC.IssuerChanged, addrTopic(next)],
+    data: dataWords(epoch)
+  }, bn * 10);
+  const mkSusp = (tx, bn, id) => decodeLog({
+    transactionHash: tx, blockNumber: hex(bn), logIndex: "0x0",
+    topics: [TOPIC.Suspended, id], data: "0x"
+  }, bn * 10);
+  const mkRev = (tx, bn, id) => decodeLog({
+    transactionHash: tx, blockNumber: hex(bn), logIndex: "0x0",
+    topics: [TOPIC.Revoked, id], data: "0x"
+  }, bn * 10);
+
+  // Before any IssuerChanged, initial issuer is unknown unless passed explicitly.
+  const preRot = replayRegistryEvents([mkOffer("0x1", 1, id3, HUMAN_CTRL, 1, 5000, 1)], { nowSec: 1000 });
+  assert.equal(preRot.diagnostics.issuerKnown, false);
+  assert.equal(preRot.counts.pendingAcceptableOffers, 1);
+  assert.ok(preRot.diagnostics.warnings.some(wMsg => wMsg.includes("Initial issuer is unknown")));
+
+  const events = [
+    mkOffer("0xa1", 10, id1, HUMAN_CTRL, 1, 5000, 1),
+    mkReg("0xa2", 11, id1, HUMAN_CTRL, 1, 5000, 1),
+    mkOffer("0xa3", 12, id2, ENT_CTRL, 2, 1500, 1),
+    mkReg("0xa4", 13, id2, ENT_CTRL, 2, 1500, 1),
+    mkOffer("0xa5", 14, id3, HUMAN_CTRL, 1, 5000, 1),
+    mkOffer("0xa6", 15, id4, HUMAN_CTRL, 1, 4000, 1),
+    mkOffer("0xa7", 16, id4, HUMAN_CTRL, 1, 4500, 1), // replaces 0xa6
+    mkReg("0xa8", 17, id4, HUMAN_CTRL, 1, 4500, 1),
+    mkRot("0xa9", 18, ISSUER_2, 2),                    // invalidates id3 offer
+    mkOffer("0xaa", 19, id4, HUMAN_CTRL, 1, 6000, 2), // renewal offer on id4
+    mkSusp("0xab", 20, id4),                          // suspends id4 & deletes 0xaa
+    mkOffer("0xac", 21, id4, HUMAN_CTRL, 1, 3000, 2), // reinstatement offer (shorter ok when suspended)
+    mkReg("0xad", 22, id4, HUMAN_CTRL, 1, 3000, 2),
+    mkOffer("0xae", 23, id5, ENT_CTRL, 2, 5000, 2),
+    mkReg("0xaf", 24, id5, ENT_CTRL, 2, 5000, 2),
+    mkOffer("0xb0", 25, id5, ENT_CTRL, 2, 6000, 2),
+    mkRev("0xb1", 26, id5),                           // revokes id5 & deletes 0xb0
+    mkOffer("0xb2", 27, id1, HUMAN_CTRL, 1, 4000, 2), // non-extending renewal (4000 <= 5000)
+    mkOffer("0xb3", 28, id6, HUMAN_CTRL, 1, 1800, 2), // expires at nowSec=2000
+    mkOffer("0xb4", 29, b32(7), ENT_CTRL, 2, 9000, 2) // acceptable pending offer
+  ];
+
+  const res = replayRegistryEvents(events, { nowSec: 2000 });
+  assert.equal(res.diagnostics.issuerKnown, true);
+  assert.equal(res.state.issuer, ISSUER_2);
+  assert.equal(res.state.issuerEpoch, 2);
+  assert.equal(res.counts.issuerRotations, 1);
+  assert.equal(res.counts.activeRecords, 2); // id1, id4
+  assert.equal(res.counts.activeHuman, 2);
+  assert.equal(res.counts.activeEnterprise, 0);
+  assert.equal(res.counts.expiredRecords, 1); // id2
+  assert.equal(res.counts.suspendedRecords, 0);
+  assert.equal(res.counts.revokedRecords, 1); // id5
+  assert.equal(res.counts.pendingAcceptableOffers, 1); // b32(7)
+  assert.equal(res.counts.unacceptableStoredOffers, 2); // id1 (non_extending_renewal), id6 (expired)
+  assert.deepEqual(res.diagnostics.silentOfferInvalidationsByReason, {
+    replaced: 1,
+    issuer_rotated: 1,
+    revoked: 1,
+    suspended: 1,
+    expired: 1,
+    non_extending_renewal: 1
+  });
+  assert.equal(res.counts.silentlyInvalidatedOffersTotal, 6);
+});
+
+const hex = n => "0x" + BigInt(n).toString(16);

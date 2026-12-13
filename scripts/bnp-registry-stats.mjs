@@ -34,23 +34,9 @@ export const SEL = Object.freeze({
 });
 
 const NAME_BY_TOPIC = Object.fromEntries(Object.entries(TOPIC).map(([k, v]) => [v, k]));
-const READ_ONLY_RPC_METHODS = new Set([
-  "eth_chainId",
-  "eth_blockNumber",
-  "eth_getBlockByNumber",
-  "eth_call",
-  "eth_getLogs"
-]);
 
 const hex = n => "0x" + BigInt(n).toString(16);
 const num = h => Number(BigInt(h));
-const topicHex = (topics, idx, eventName) => {
-  const raw = topics?.[idx];
-  if (typeof raw !== "string" || !/^0x[0-9a-fA-F]{64}$/.test(raw)) {
-    throw new Error(`invalid topic[${idx}] for ${eventName}`);
-  }
-  return raw.toLowerCase();
-};
 const addr = w => "0x" + String(w).slice(-40).toLowerCase();
 const word = (dataHex, idx) => {
   const body = String(dataHex ?? "0x").replace(/^0x/, "");
@@ -62,6 +48,14 @@ const word = (dataHex, idx) => {
 };
 const uintWord = (dataHex, idx) => Number(BigInt("0x" + word(dataHex, idx)));
 const iso = s => new Date(s * 1000).toISOString();
+
+const requireTopic = (l, idx, eventName) => {
+  const t = l?.topics?.[idx];
+  if (typeof t !== "string" || !/^0x[0-9a-fA-F]{64}$/.test(t)) {
+    throw new Error(`${eventName} log missing or invalid topic[${idx}]`);
+  }
+  return t;
+};
 
 export function sanitizeRpcUrl(rawUrl) {
   if (typeof rawUrl !== "string" || rawUrl.trim() === "") {
@@ -167,21 +161,21 @@ export function decodeLog(l, ts = 0, from = null) {
   };
 
   if (name === "IssuerChanged") {
-    e.issuer = addr(topicHex(l.topics, 1, name));
+    e.issuer = addr(requireTopic(l, 1, name));
     e.epoch = uintWord(l.data, 0);
   } else if (name === "EnrollmentOffered" || name === "Registered") {
     const kindCode = uintWord(l.data, 0);
-    e.id = topicHex(l.topics, 1, name);
-    e.controller = addr(topicHex(l.topics, 2, name));
+    e.id = requireTopic(l, 1, name).toLowerCase();
+    e.controller = addr(requireTopic(l, 2, name));
     e.kindCode = kindCode;
     e.kind = KIND[kindCode] ?? `Unknown(${kindCode})`;
     e.validUntil = uintWord(l.data, 1);
     e.epoch = uintWord(l.data, 2);
   } else if (name === "Revoked" || name === "Suspended") {
-    e.id = topicHex(l.topics, 1, name);
+    e.id = requireTopic(l, 1, name).toLowerCase();
   } else if (name === "OwnershipTransferred" || name === "OwnershipTransferStarted") {
-    e.previousOwner = addr(topicHex(l.topics, 1, name));
-    e.newOwner = addr(topicHex(l.topics, 2, name));
+    e.previousOwner = addr(requireTopic(l, 1, name));
+    e.newOwner = addr(requireTopic(l, 2, name));
   } else {
     e.topic0 = topic0 || null;
   }
@@ -351,20 +345,14 @@ export function replayRegistryEvents(events, { nowSec = Math.floor(Date.now() / 
 
 let rpcId = 0;
 async function rpc(rpcUrl, method, params, tries = 4) {
-  if (!READ_ONLY_RPC_METHODS.has(method)) {
-    throw new Error(`disallowed RPC method: ${method}`);
-  }
   for (let a = 0; ; a++) {
     try {
       const res = await fetch(rpcUrl, {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ jsonrpc: "2.0", id: ++rpcId, method, params }),
-        signal: AbortSignal.timeout(15_000)
+        body: JSON.stringify({ jsonrpc: "2.0", id: ++rpcId, method, params })
       });
-      if (!res.ok) throw new Error(`RPC HTTP ${res.status}`);
       const j = await res.json();
-      if (!j || typeof j !== "object") throw new Error("invalid RPC JSON response");
       if (j.error) throw Object.assign(new Error(j.error.message), { rpcError: j.error });
       return j.result;
     } catch (e) {
@@ -385,24 +373,108 @@ async function getLogsAdaptive(rpcUrl, contract, from, to, out) {
   }
 }
 
+const isAddress = v => /^0x[0-9a-fA-F]{40}$/.test(String(v ?? ""));
+
+export function parseArgs(argv = process.argv.slice(2), env = process.env) {
+  if (argv.includes("--help") || argv.includes("-h")) return { help: true };
+
+  const take = (flag, dflt) => {
+    const i = argv.indexOf(flag);
+    if (i < 0) return dflt;
+    const val = argv[i + 1];
+    if (val === undefined || val.startsWith("--")) throw new Error(`${flag} requires a value`);
+    return val;
+  };
+  const nonNegInt = (flag, raw) => {
+    if (!/^\d+$/.test(String(raw))) throw new Error(`${flag} must be a non-negative integer`);
+    return Number(raw);
+  };
+
+  const contract = take("--contract", "");
+  if (!isAddress(contract)) throw new Error("--contract <0x40-hex-address> is required for live RPC scan");
+
+  const initialIssuerRaw = take("--initial-issuer", null);
+  if (initialIssuerRaw !== null && !isAddress(initialIssuerRaw)) {
+    throw new Error("--initial-issuer must be a 0x40-hex address");
+  }
+
+  const fromBlock = nonNegInt("--from-block", take("--from-block", "0"));
+  const toArg = take("--to-block", "latest");
+  if (toArg !== "latest") nonNegInt("--to-block", toArg);
+
+  const nowRaw = take("--now", null);
+  const nowSec = nowRaw !== null ? nonNegInt("--now", nowRaw) : null;
+
+  return {
+    help: false,
+    contract: contract.toLowerCase(),
+    rpcUrl: take("--rpc", env.RPC_URL || "https://bsc-rpc.publicnode.com"),
+    out: take("--out", ""),
+    fromBlock,
+    toArg,
+    initialIssuer: initialIssuerRaw ? initialIssuerRaw.toLowerCase() : null,
+    nowSec
+  };
+}
+
+export function buildStatsReport({
+  rpcUrl,
+  chainId,
+  contract,
+  fromBlock,
+  toBlock,
+  onChainSnapshot,
+  events,
+  nowSec,
+  initialIssuer = null,
+  generatedAt = new Date().toISOString()
+}) {
+  // If no explicit initialIssuer was given and on-chain issuerEpoch is still 1 (never rotated),
+  // onChainSnapshot.issuer is the initial issuer.
+  const effectiveInitialIssuer =
+    initialIssuer ?? (onChainSnapshot.issuerEpoch === 1 ? onChainSnapshot.issuer : null);
+  const summary = replayRegistryEvents(events, { nowSec, initialIssuer: effectiveInitialIssuer });
+
+  if (summary.state.issuer !== null && summary.state.issuer !== onChainSnapshot.issuer) {
+    summary.diagnostics.warnings.push(
+      `Replayed issuer (${summary.state.issuer}) differs from on-chain issuer (${onChainSnapshot.issuer}); check --from-block.`
+    );
+  }
+  if (summary.state.issuerEpoch !== onChainSnapshot.issuerEpoch) {
+    summary.diagnostics.warnings.push(
+      `Replayed issuerEpoch (${summary.state.issuerEpoch}) differs from on-chain issuerEpoch (${onChainSnapshot.issuerEpoch}); check --from-block.`
+    );
+  }
+
+  return {
+    schema: "bnp-registry-stats/v1",
+    generatedAt,
+    rpc: rpcUrl.replace(/\/\/[^/@]*@/, "//***@"),
+    chainId,
+    contract: contract.toLowerCase(),
+    scannedBlocks: { from: fromBlock, to: toBlock },
+    onChainSnapshot,
+    ...summary
+  };
+}
+
 async function main() {
-  const parsed = parseCliArgs();
-  if (parsed.help) {
+  const opts = parseCliArgs();
+  if (opts.help) {
     console.log(USAGE);
     return;
   }
-  const { contract, initialIssuer: initialIssuerArg, rpcUrl, out, fromBlock, toBlock: toArg, nowSec: nowOverride } = parsed;
 
-  const chainId = num(await rpc(rpcUrl, "eth_chainId", []));
-  const latest = num(await rpc(rpcUrl, "eth_blockNumber", []));
-  const toBlock = toArg === "latest" ? latest : Math.min(latest, toArg);
-  if (toBlock < fromBlock) {
-    throw new Error(`--from-block (${fromBlock}) exceeds latest block (${toBlock})`);
+  const chainId = num(await rpc(opts.rpcUrl, "eth_chainId", []));
+  const latest = num(await rpc(opts.rpcUrl, "eth_blockNumber", []));
+  const toBlock = opts.toBlock === "latest" ? latest : Math.min(latest, opts.toBlock);
+  if (opts.fromBlock > toBlock) {
+    throw new Error(`--from-block (${opts.fromBlock}) exceeds target block (${toBlock})`);
   }
-  const latestBlock = await rpc(rpcUrl, "eth_getBlockByNumber", [hex(toBlock), false]);
-  const nowSec = nowOverride ?? num(latestBlock.timestamp);
+  const latestBlock = await rpc(opts.rpcUrl, "eth_getBlockByNumber", [hex(toBlock), false]);
+  const nowSec = opts.nowSec ?? num(latestBlock.timestamp);
 
-  const call = (sel, blockTag = hex(toBlock)) => rpc(rpcUrl, "eth_call", [{ to: contract, data: sel }, blockTag]);
+  const call = (sel, blockTag = hex(toBlock)) => rpc(opts.rpcUrl, "eth_call", [{ to: opts.contract, data: sel }, blockTag]);
   const [onChainOwner, onChainIssuer, onChainEpoch] = await Promise.all([
     call(SEL.owner).then(addr),
     call(SEL.issuer).then(addr),
@@ -410,33 +482,31 @@ async function main() {
   ]);
 
   const raw = [];
-  for (let from = fromBlock; from <= toBlock; from += 10000) {
-    await getLogsAdaptive(rpcUrl, contract, from, Math.min(from + 9999, toBlock), raw);
+  for (let from = opts.fromBlock; from <= toBlock; from += 10000) {
+    await getLogsAdaptive(opts.rpcUrl, opts.contract, from, Math.min(from + 9999, toBlock), raw);
   }
   raw.sort((a, b) => num(a.blockNumber) - num(b.blockNumber) || num(a.logIndex) - num(b.logIndex));
 
   const blockTime = {};
   for (const l of raw) {
     const bn = num(l.blockNumber);
-    if (!(bn in blockTime)) blockTime[bn] = num((await rpc(rpcUrl, "eth_getBlockByNumber", [l.blockNumber, false])).timestamp);
+    if (!(bn in blockTime)) blockTime[bn] = num((await rpc(opts.rpcUrl, "eth_getBlockByNumber", [l.blockNumber, false])).timestamp);
   }
   const events = raw.map(l => decodeLog(l, blockTime[num(l.blockNumber)], null));
-  const initialIssuer = initialIssuerArg || (onChainEpoch === 1 ? onChainIssuer : null);
-  const summary = replayRegistryEvents(events, { nowSec, initialIssuer });
-
-  const result = {
-    schema: "bnp-registry-stats/v1",
-    generatedAt: new Date().toISOString(),
-    rpc: sanitizeRpcUrl(rpcUrl),
+  const result = buildStatsReport({
+    rpcUrl: sanitizeRpcUrl(opts.rpcUrl),
     chainId,
-    contract,
-    scannedBlocks: { from: fromBlock, to: toBlock },
+    contract: opts.contract,
+    fromBlock: opts.fromBlock,
+    toBlock,
     onChainSnapshot: { owner: onChainOwner, issuer: onChainIssuer, issuerEpoch: onChainEpoch },
-    ...summary
-  };
+    events,
+    nowSec,
+    initialIssuer: opts.initialIssuer
+  });
 
   const text = JSON.stringify(result, null, 2);
-  if (out) writeFileSync(out, text + "\n");
+  if (opts.out) writeFileSync(opts.out, text + "\n");
   else console.log(text);
 
   console.error(

@@ -6,7 +6,7 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import { TOPIC, SEL, decodeLog, replayRegistryEvents, sanitizeRpcUrl, parseCliArgs } from "../scripts/bnp-registry-stats.mjs";
+import { TOPIC, SEL, decodeLog, replayRegistryEvents, sanitizeRpcUrl, parseCliArgs, parseArgs, buildStatsReport } from "../scripts/bnp-registry-stats.mjs";
 
 const execFileAsync = promisify(execFile);
 
@@ -181,6 +181,111 @@ test("replays rules, flags missing initial issuer, and classifies silent offer i
     non_extending_renewal: 1
   });
   assert.equal(res.counts.silentlyInvalidatedOffersTotal, 6);
+});
+
+test("parseArgs validates CLI flags, addresses, integers, and help", () => {
+  assert.deepEqual(parseArgs(["--help"]), { help: true });
+  assert.deepEqual(parseArgs(["-h"]), { help: true });
+
+  const parsed = parseArgs(
+    [
+      "--contract", "0xAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAa",
+      "--initial-issuer", "0x" + ISSUER_1.slice(2).toUpperCase(),
+      "--from-block", "100",
+      "--to-block", "250",
+      "--now", "2000",
+      "--out", "out.json"
+    ],
+    { RPC_URL: "https://rpc.example" }
+  );
+  assert.deepEqual(parsed, {
+    help: false,
+    contract: "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    rpcUrl: "https://rpc.example",
+    out: "out.json",
+    fromBlock: 100,
+    toArg: "250",
+    initialIssuer: ISSUER_1,
+    nowSec: 2000
+  });
+
+  assert.throws(() => parseArgs([]), /--contract/);
+  assert.throws(() => parseArgs(["--contract", "0x123"]), /--contract/);
+  assert.throws(() => parseArgs(["--contract", ISSUER_1, "--initial-issuer", "bad"]), /--initial-issuer/);
+  assert.throws(() => parseArgs(["--contract", ISSUER_1, "--from-block", "abc"]), /--from-block/);
+  assert.throws(() => parseArgs(["--contract", ISSUER_1, "--to-block", "-1"]), /--to-block/);
+  assert.throws(() => parseArgs(["--contract", ISSUER_1, "--now", "1.5"]), /--now/);
+  assert.throws(() => parseArgs(["--contract", ISSUER_1, "--rpc"]), /requires a value/);
+});
+
+test("buildStatsReport emits bnp-registry-stats/v1 schema, resolves epoch-1 issuer, and flags snapshot drift", () => {
+  const contract = "0x9999999999999999999999999999999999999999";
+  const owner1 = "0x5555555555555555555555555555555555555555";
+  const owner2 = "0x6666666666666666666666666666666666666666";
+
+  const ownershipEvents = [
+    decodeLog({
+      transactionHash: "0x10", blockNumber: "0x1", logIndex: "0x0",
+      topics: [TOPIC.OwnershipTransferStarted, addrTopic(owner1), addrTopic(owner2)],
+      data: "0x"
+    }, 100),
+    decodeLog({
+      transactionHash: "0x11", blockNumber: "0x2", logIndex: "0x0",
+      topics: [TOPIC.OwnershipTransferred, addrTopic(owner1), addrTopic(owner2)],
+      data: "0x"
+    }, 200)
+  ];
+
+  // Epoch 1 without IssuerChanged: onChainSnapshot.issuer resolves initialIssuer automatically.
+  const report = buildStatsReport({
+    rpcUrl: "https://user:secret@bsc-rpc.example/v1",
+    chainId: 56,
+    contract,
+    fromBlock: 0,
+    toBlock: 50,
+    onChainSnapshot: { owner: owner2, issuer: ISSUER_1, issuerEpoch: 1 },
+    events: ownershipEvents,
+    nowSec: 300,
+    generatedAt: "2026-12-14T00:00:00.000Z"
+  });
+
+  assert.equal(report.schema, "bnp-registry-stats/v1");
+  assert.equal(report.generatedAt, "2026-12-14T00:00:00.000Z");
+  assert.equal(report.rpc, "https://***@bsc-rpc.example/v1");
+  assert.equal(report.chainId, 56);
+  assert.equal(report.contract, contract);
+  assert.deepEqual(report.scannedBlocks, { from: 0, to: 50 });
+  assert.equal(report.state.owner, owner2);
+  assert.equal(report.state.pendingOwner, null);
+  assert.equal(report.state.issuer, ISSUER_1);
+  assert.equal(report.diagnostics.issuerKnown, true);
+  assert.equal(report.diagnostics.warnings.length, 0);
+
+  // When onChainSnapshot has rotated ahead of scanned events, drift warnings are emitted.
+  const drifted = buildStatsReport({
+    rpcUrl: "https://bsc-rpc.example",
+    chainId: 56,
+    contract,
+    fromBlock: 10,
+    toBlock: 50,
+    onChainSnapshot: { owner: owner2, issuer: ISSUER_2, issuerEpoch: 2 },
+    events: [],
+    nowSec: 300,
+    initialIssuer: ISSUER_1
+  });
+  assert.ok(drifted.diagnostics.warnings.some(m => m.includes("Replayed issuer")));
+  assert.ok(drifted.diagnostics.warnings.some(m => m.includes("Replayed issuerEpoch")));
+});
+
+test("decodeLog rejects malformed topics on known events", () => {
+  assert.throws(
+    () => decodeLog({ topics: [TOPIC.IssuerChanged], data: dataWords(2) }, 100),
+    /IssuerChanged log missing or invalid topic\[1\]/
+  );
+  assert.throws(
+    () => decodeLog({ topics: [TOPIC.EnrollmentOffered, b32(1)], data: dataWords(1, 2000, 1) }, 100),
+    /EnrollmentOffered log missing or invalid topic\[2\]/
+  );
 });
 
 const hex = n => "0x" + BigInt(n).toString(16);

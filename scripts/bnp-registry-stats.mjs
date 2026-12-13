@@ -2,7 +2,7 @@
 // Read-only observability & event-replay tool for BusinessNetworkRegistry (BNP EVM reference).
 // Zero dependencies (Node >= 18). Read-only: only eth_* read calls, no signing, no writes.
 //
-//   node scripts/bnp-registry-stats.mjs --contract 0x... [--rpc URL] [--from-block N] [--to-block latest] [--initial-issuer 0x...] [--now SEC] [--out stats.json]
+//   node scripts/bnp-registry-stats.mjs --contract 0x... [--rpc URL] [--from-block N] [--to-block latest] [--initial-issuer 0x...] [--now UNIX_SEC] [--out stats.json]
 //
 // Why this exists: BusinessNetworkRegistry has no on-chain counters/enumeration, emits no event on
 // initial deployment for `issuer`, emits no event on member expiry, and silently invalidates offers
@@ -41,7 +41,9 @@ const addr = w => "0x" + String(w).slice(-40).toLowerCase();
 const word = (dataHex, idx) => {
   const body = String(dataHex ?? "0x").replace(/^0x/, "");
   const chunk = body.slice(idx * 64, idx * 64 + 64);
-  if (chunk.length !== 64) throw new Error(`short log data at word ${idx}`);
+  if (chunk.length !== 64 || !/^[0-9a-fA-F]{64}$/.test(chunk)) {
+    throw new Error(`invalid log data at word ${idx}`);
+  }
   return chunk;
 };
 const uintWord = (dataHex, idx) => Number(BigInt("0x" + word(dataHex, idx)));
@@ -55,7 +57,97 @@ const requireTopic = (l, idx, eventName) => {
   return t;
 };
 
+export function sanitizeRpcUrl(rawUrl) {
+  if (typeof rawUrl !== "string" || rawUrl.trim() === "") {
+    throw new Error("RPC URL must be a non-empty http(s) URL");
+  }
+  let u;
+  try {
+    u = new URL(rawUrl);
+  } catch {
+    throw new Error("invalid RPC URL");
+  }
+  if (u.protocol !== "http:" && u.protocol !== "https:") {
+    throw new Error(`unsupported RPC URL protocol: ${u.protocol}`);
+  }
+  const hasPath = u.pathname && u.pathname !== "/";
+  return `${u.protocol}//${u.host}${hasPath ? "/***" : ""}`;
+}
+
+function parseNonNegInt(raw, flagName) {
+  if (typeof raw === "boolean" || String(raw).trim() === "") {
+    throw new Error(`${flagName} must be a non-negative integer`);
+  }
+  const n = Number(raw);
+  if (!Number.isSafeInteger(n) || n < 0) {
+    throw new Error(`${flagName} must be a non-negative safe integer`);
+  }
+  return n;
+}
+
+export const USAGE = `Usage: node scripts/bnp-registry-stats.mjs --contract <0x...> [options]
+
+Options:
+  --contract <addr>        BusinessNetworkRegistry contract address (required)
+  --rpc <url>              JSON-RPC URL (default: $RPC_URL or https://bsc-rpc.publicnode.com)
+  --from-block <n>         Start block number (default: 0)
+  --to-block <n|latest>    End block number or "latest" (default: latest)
+  --initial-issuer <addr>  Initial issuer address if not inferable from logs
+  --now <unix-sec>         Evaluation timestamp in seconds (default: toBlock timestamp)
+  --out <file>             Write JSON report to file instead of stdout
+  -h, --help               Show this help message`;
+
+export function parseCliArgs(argv = process.argv.slice(2), env = process.env) {
+  if (argv.includes("--help") || argv.includes("-h")) {
+    return { help: true };
+  }
+  const getVal = (name, dflt) => {
+    const i = argv.indexOf(name);
+    if (i < 0) return dflt;
+    const val = argv[i + 1];
+    if (val === undefined || val.startsWith("--")) {
+      throw new Error(`${name} requires a value`);
+    }
+    return val;
+  };
+
+  const contract = getVal("--contract", "");
+  if (!/^0x[0-9a-fA-F]{40}$/.test(String(contract))) {
+    throw new Error("--contract <0x40-hex-address> is required for live RPC scan");
+  }
+  const initialIssuerRaw = getVal("--initial-issuer", "");
+  if (initialIssuerRaw !== "" && !/^0x[0-9a-fA-F]{40}$/.test(String(initialIssuerRaw))) {
+    throw new Error("--initial-issuer must be a 0x40-hex address");
+  }
+  const initialIssuer = initialIssuerRaw ? initialIssuerRaw.toLowerCase() : null;
+
+  const rpcUrl = getVal("--rpc", env.RPC_URL || "https://bsc-rpc.publicnode.com");
+  sanitizeRpcUrl(rpcUrl);
+
+  const out = getVal("--out", "");
+  if (out !== "" && out.trim() === "") {
+    throw new Error("--out must be a non-empty file path");
+  }
+
+  const fromBlock = parseNonNegInt(getVal("--from-block", "0"), "--from-block");
+  const toArg = getVal("--to-block", "latest");
+  let toBlock = "latest";
+  if (toArg !== "latest") {
+    toBlock = parseNonNegInt(toArg, "--to-block");
+    if (toBlock < fromBlock) {
+      throw new Error("--to-block must be >= --from-block");
+    }
+  }
+
+  const nowRaw = getVal("--now", null);
+  const nowSec = nowRaw === null ? null : parseNonNegInt(nowRaw, "--now");
+
+  return { help: false, contract: contract.toLowerCase(), initialIssuer, rpcUrl, out, fromBlock, toBlock, nowSec };
+}
+
 export function decodeLog(l, ts = 0, from = null) {
+  if (!l || typeof l !== "object") throw new Error("log entry must be an object");
+  if (!Number.isFinite(ts) || ts < 0) throw new Error("timestamp must be a non-negative finite number");
   const topic0 = String(l.topics?.[0] ?? "").toLowerCase();
   const name = NAME_BY_TOPIC[topic0] ?? "Unknown";
   const e = {
@@ -327,9 +419,6 @@ export async function getLogsAdaptive(rpcUrl, contract, from, to, out, rpcOpts) 
   }
 }
 
-export const USAGE =
-  "Usage: node scripts/bnp-registry-stats.mjs --contract <0x40-hex> [--rpc URL] [--from-block N] [--to-block latest|N] [--initial-issuer 0x40-hex] [--now SEC] [--out FILE]";
-
 const isAddress = v => /^0x[0-9a-fA-F]{40}$/.test(String(v ?? ""));
 
 export function parseArgs(argv = process.argv.slice(2), env = process.env) {
@@ -438,7 +527,7 @@ const requireBlock = (block, blockTag) => {
 };
 
 async function main() {
-  const opts = parseArgs();
+  const opts = parseCliArgs();
   if (opts.help) {
     console.log(USAGE);
     return;
@@ -446,7 +535,7 @@ async function main() {
 
   const chainId = num(await rpc(opts.rpcUrl, "eth_chainId", []));
   const latest = num(await rpc(opts.rpcUrl, "eth_blockNumber", []));
-  const toBlock = opts.toArg === "latest" ? latest : Math.min(latest, Number(opts.toArg));
+  const toBlock = opts.toBlock === "latest" ? latest : Math.min(latest, opts.toBlock);
   if (opts.fromBlock > toBlock) {
     throw new Error(`--from-block (${opts.fromBlock}) exceeds target block (${toBlock})`);
   }
@@ -482,7 +571,7 @@ async function main() {
   }
   const events = raw.map(l => decodeLog(l, blockTime[num(l.blockNumber)], null));
   const result = buildStatsReport({
-    rpcUrl: opts.rpcUrl,
+    rpcUrl: sanitizeRpcUrl(opts.rpcUrl),
     chainId,
     contract: opts.contract,
     fromBlock: opts.fromBlock,

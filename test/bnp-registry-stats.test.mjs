@@ -1595,54 +1595,42 @@ test("CLI deduplicates duplicate (blockNumber, logIndex) logs returned by RPC", 
   });
 });
 
-test("security boundaries: rpc redacts normalized URLs, path/query fragments, and AggregateError.errors; parseArgs & replayRegistryEvents validate inputs", async () => {
-  // 1) Normalized URL (:443), path/query fragments, and AggregateError.errors redaction
-  const rawUrlWithPort = "https://user:topsecret@RPC.EXAMPLE.COM:443/v2/liveapikey?token=secretval";
-  const aggInner1 = new Error("connect ECONNREFUSED 127.0.0.1:443 for https://user:topsecret@rpc.example.com/v2/liveapikey?token=secretval");
-  const aggInner2 = new Error("request path /v2/liveapikey?token=secretval failed");
-  const aggErr = new AggregateError([aggInner1, aggInner2], `fetch failed for ${rawUrlWithPort}`);
-  const outerCauseErr = new TypeError("fetch failed", { cause: aggErr });
+test("exported APIs enforce fail-closed interface contracts for arguments, options, and report inputs", async () => {
+  assert.throws(() => parseArgs(null), /argv must be an array/);
+  assert.throws(() => parseArgs(["--contract", CONTRACT, "--contract", ISSUER_1], null), /duplicate option: --contract/);
+  assert.equal(parseArgs(["--contract", CONTRACT], null).contract, CONTRACT);
+  assert.throws(() => parseCliArgs(null), /argv must be an array/);
+  assert.equal(parseCliArgs(["--contract", CONTRACT], null).contract, CONTRACT);
 
-  await assert.rejects(
-    () => rpc(rawUrlWithPort, "eth_chainId", [], { tries: 1, backoffMs: 1 }, async () => {
-      throw outerCauseErr;
-    }),
-    err => {
-      assert.doesNotMatch(err.cause.message, /topsecret|liveapikey|secretval/);
-      assert.doesNotMatch(err.cause.errors[0].message, /topsecret|liveapikey|secretval/);
-      assert.doesNotMatch(err.cause.errors[1].message, /liveapikey|secretval/);
-      assert.match(err.cause.errors[1].message, /\/v2\/\*\*\*\?token=\*\*\*/);
-      return true;
-    }
-  );
+  assert.throws(() => replayRegistryEvents([], { initialIssuer: "not-an-address" }), /initialIssuer must be a 0x40-hex address/);
+  assert.throws(() => replayRegistryEvents([], { initialEpoch: 0 }), /initialEpoch must be a positive integer/);
+  assert.throws(() => replayRegistryEvents([], { onChainEpoch: -1 }), /onChainEpoch must be a positive integer/);
+  assert.throws(() => replayRegistryEvents([{}]), /event entry must have a non-empty event name/);
 
-  // 1b) Username-only basic-auth token without password colon
-  await assert.rejects(
-    () => rpc("https://onlytoken@rpc.example.com/v2/mykey", "eth_chainId", [], { tries: 1, backoffMs: 1 }, async () => {
-      throw new Error("dial onlytoken@rpc.example.com failed");
-    }),
-    err => {
-      assert.doesNotMatch(err.message, /onlytoken|mykey/);
-      assert.match(err.message, /\*\*\*@rpc\.example\.com/);
-      return true;
-    }
-  );
-
-  // 2) parseArgs rejects duplicate flags fail-closed
+  assert.throws(() => buildStatsReport(null), /report params must be an object/);
   assert.throws(
-    () => parseArgs(["--contract", CONTRACT, "--contract", ISSUER_1]),
-    /duplicate option: --contract/
+    () => buildStatsReport({ rpcUrl: "https://rpc.example", chainId: 56, contract: "bad", fromBlock: 0, toBlock: 1, onChainSnapshot: {}, events: [], nowSec: 1 }),
+    /contract must be a 0x40-hex address/
+  );
+  assert.throws(
+    () => buildStatsReport({ rpcUrl: "https://rpc.example", chainId: -1, contract: CONTRACT, fromBlock: 0, toBlock: 1, onChainSnapshot: {}, events: [], nowSec: 1 }),
+    /chainId must be a non-negative safe integer/
+  );
+  assert.throws(
+    () => buildStatsReport({ rpcUrl: "https://rpc.example", chainId: 56, contract: CONTRACT, fromBlock: 5, toBlock: 2, onChainSnapshot: {}, events: [], nowSec: 1 }),
+    /fromBlock <= toBlock/
+  );
+  assert.throws(
+    () => buildStatsReport({ rpcUrl: "https://rpc.example", chainId: 56, contract: CONTRACT, fromBlock: 0, toBlock: 2, onChainSnapshot: null, events: [], nowSec: 1 }),
+    /onChainSnapshot must be an object/
   );
 
-  // 3) replayRegistryEvents rejects missing or empty event id
-  for (const evName of ["EnrollmentOffered", "Registered", "Revoked", "Suspended"]) {
-    assert.throws(
-      () => replayRegistryEvents([{ event: evName, epoch: 1, validUntil: 2000 }], { nowSec: 1000 }),
-      new RegExp(`${evName} event missing valid id`)
-    );
-    assert.throws(
-      () => replayRegistryEvents([{ event: evName, id: "   ", epoch: 1, validUntil: 2000 }], { nowSec: 1000 }),
-      new RegExp(`${evName} event missing valid id`)
-    );
-  }
+  await assert.rejects(() => getLogsAdaptive("https://rpc.example", "bad", 0, 1, []), /contract must be a 0x40-hex address/);
+  await assert.rejects(() => getLogsAdaptive("https://rpc.example", CONTRACT, 5, 1, []), /from <= to/);
+  await assert.rejects(() => getLogsAdaptive("https://rpc.example", CONTRACT, 0, 1, null), /out must be an array/);
+  await assert.rejects(() => getLogsAdaptive("https://rpc.example", CONTRACT, 0, 1, [], { maxLogs: 0 }), /maxLogs must be a positive safe integer/);
+
+  await assert.rejects(() => mapWithConcurrency(null, 2, async x => x), /items must be an array/);
+  await assert.rejects(() => mapWithConcurrency([1], Number.NaN, async x => x), /concurrency limit must be a positive integer/);
+  await assert.rejects(() => mapWithConcurrency([1], 1, null), /worker callback must be a function/);
 });

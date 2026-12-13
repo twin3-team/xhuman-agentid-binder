@@ -698,18 +698,18 @@ async function main() {
   keyed.sort((a, b) => a.bn - b.bn || a.li - b.li);
 
   const blockTime = { [toBlock]: num(latestBlock.timestamp) };
-  const missingBlocks = [];
-  const seenMissing = new Set();
+  const missingBlocks = new Set();
   for (const { l, bn } of keyed) {
     if (bn in blockTime) continue;
     if (l.blockTimestamp != null) {
       blockTime[bn] = num(l.blockTimestamp);
-    } else if (!seenMissing.has(bn)) {
-      seenMissing.add(bn);
-      missingBlocks.push(bn);
+      // A later log can supply the timestamp for the entire block.
+      missingBlocks.delete(bn);
+    } else {
+      missingBlocks.add(bn);
     }
   }
-  await mapWithConcurrency(missingBlocks, DEFAULT_BLOCK_CONCURRENCY, async (bn) => {
+  await mapWithConcurrency([...missingBlocks], DEFAULT_BLOCK_CONCURRENCY, async (bn) => {
     const blk = requireBlock(
       await rpc(opts.rpcUrl, "eth_getBlockByNumber", [hex(bn), false]),
       bn

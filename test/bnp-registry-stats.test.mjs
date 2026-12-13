@@ -1356,3 +1356,57 @@ test("replayRegistryEvents tracks 2-step ownership, expired/suspended offer acce
   assert.equal(res.unacceptableOffers[0].invalidReason, "non_extending_renewal");
   assert.equal(res.diagnostics.silentOfferInvalidationsByReason.issuer_rotated, 5);
 });
+
+test("rpc enforces http(s) URLs fail-closed and redacts secrets across message, stack, and cause", async () => {
+  let fetchCalled = 0;
+  await assert.rejects(
+    () => rpc("file:///etc/passwd", "eth_chainId", [], { tries: 3, backoffMs: 1 }, async () => {
+      fetchCalled++;
+      return { ok: true, json: async () => ({ result: "0x1" }) };
+    }),
+    /unsupported RPC URL protocol/
+  );
+  await assert.rejects(
+    () => rpc("", "eth_chainId", [], { tries: 3, backoffMs: 1 }, async () => {
+      fetchCalled++;
+      return { ok: true, json: async () => ({ result: "0x1" }) };
+    }),
+    /non-empty http\(s\) URL/
+  );
+  assert.equal(fetchCalled, 0);
+
+  const secretUrl = "https://user:topsecret@rpc.example.com/v2/liveapikey?key=val";
+  const innerCause = new Error(`connect ECONNREFUSED ${secretUrl} (auth user:topsecret@rpc.example.com)`);
+  innerCause.stack = `Error: connect ECONNREFUSED ${secretUrl}\n    at socket (net.js:1:1)`;
+  const outerErr = new TypeError(`fetch failed for ${secretUrl}`, { cause: innerCause });
+  outerErr.stack = `TypeError: fetch failed for ${secretUrl}\n    at fetch (undici.js:1:1)`;
+
+  await assert.rejects(
+    () => rpc(secretUrl, "eth_chainId", [], { tries: 1, backoffMs: 1 }, async () => {
+      throw outerErr;
+    }),
+    err => {
+      assert.doesNotMatch(err.message, /topsecret|liveapikey|key=val/);
+      assert.doesNotMatch(err.stack ?? "", /topsecret|liveapikey|key=val/);
+      assert.match(err.message, /https:\/\/\*\*\*@rpc\.example\.com\/v2\/\*\*\*\?key=\*\*\*/);
+      assert.ok(err.cause instanceof Error);
+      assert.doesNotMatch(err.cause.message, /topsecret|liveapikey|key=val/);
+      assert.doesNotMatch(err.cause.stack ?? "", /topsecret|liveapikey|key=val/);
+      assert.match(err.cause.message, /\*\*\*@rpc\.example\.com/);
+      return true;
+    }
+  );
+
+  const timeoutCause = Object.assign(new Error(`aborted ${secretUrl}`), { name: "TimeoutError" });
+  await assert.rejects(
+    () => rpc(secretUrl, "eth_blockNumber", [], { tries: 1, timeoutMs: 25, backoffMs: 1 }, async () => {
+      throw timeoutCause;
+    }),
+    err => {
+      assert.match(err.message, /RPC timeout after 25ms for eth_blockNumber/);
+      assert.ok(err.cause instanceof Error);
+      assert.doesNotMatch(err.cause.message, /topsecret|liveapikey|key=val/);
+      return true;
+    }
+  );
+});

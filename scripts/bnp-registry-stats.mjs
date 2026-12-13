@@ -455,7 +455,59 @@ export function replayRegistryEvents(events, { nowSec = Math.floor(Date.now() / 
 let rpcId = 0;
 const RPC_TIMEOUT_MS = 15_000;
 
+function redactRpcSecrets(text, rpcUrl, sanitized) {
+  if (typeof text !== "string" || !rpcUrl) return text;
+  let out = text.split(rpcUrl).join(sanitized);
+  try {
+    const u = new URL(rpcUrl);
+    if (u.username !== "" || u.password !== "") {
+      const auth = `${u.username}:${u.password}@`;
+      out = out.split(auth).join("***@");
+      const decodedAuth = `${decodeURIComponent(u.username)}:${decodeURIComponent(u.password)}@`;
+      if (decodedAuth !== auth) out = out.split(decodedAuth).join("***@");
+    }
+  } catch {
+    // rpcUrl already validated; ignore if unparseable
+  }
+  return out;
+}
+
+function trySetProp(obj, prop, val) {
+  try {
+    obj[prop] = val;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function sanitizeRpcError(err, rpcUrl) {
+  if (!err || !rpcUrl) return err;
+  const sanitized = sanitizeRpcUrl(rpcUrl);
+  const seen = new Set();
+  for (let cur = err; cur && typeof cur === "object" && !seen.has(cur); cur = cur.cause) {
+    seen.add(cur);
+    if (typeof cur.message === "string") {
+      const nextMsg = redactRpcSecrets(cur.message, rpcUrl, sanitized);
+      if (nextMsg !== cur.message && !trySetProp(cur, "message", nextMsg) && cur === err) {
+        const wrapped = new Error(nextMsg, cur.cause !== undefined ? { cause: cur.cause } : undefined);
+        wrapped.name = cur.name || "Error";
+        for (const k of ["httpStatus", "rpcError", "nonRetryable"]) {
+          if (k in cur) wrapped[k] = cur[k];
+        }
+        err = wrapped;
+      }
+    }
+    if (typeof cur.stack === "string") {
+      const nextStack = redactRpcSecrets(cur.stack, rpcUrl, sanitized);
+      if (nextStack !== cur.stack) trySetProp(cur, "stack", nextStack);
+    }
+  }
+  return err;
+}
+
 export async function rpc(rpcUrl, method, params, opts = {}, fetchImpl = fetch) {
+  validateHttpUrl(rpcUrl);
   const { tries = 4, timeoutMs = RPC_TIMEOUT_MS, backoffMs = 400 } =
     typeof opts === "number" ? { tries: opts } : opts;
   for (let a = 0; ; a++) {
@@ -493,10 +545,7 @@ export async function rpc(rpcUrl, method, params, opts = {}, fetchImpl = fetch) 
         const err = (e?.name === "TimeoutError" || e?.name === "AbortError")
           ? new Error(`RPC timeout after ${timeoutMs}ms for ${method}`, { cause: e })
           : (e instanceof Error ? e : new Error(String(e)));
-        if (typeof err?.message === "string" && rpcUrl && err.message.includes(rpcUrl)) {
-          err.message = err.message.split(rpcUrl).join(sanitizeRpcUrl(rpcUrl));
-        }
-        throw err;
+        throw sanitizeRpcError(err, rpcUrl);
       }
       await new Promise(r => setTimeout(r, backoffMs * 2 ** a));
     }

@@ -143,9 +143,6 @@ Options:
   -h, --help               Show this help message`;
 
 export function parseCliArgs(argv = process.argv.slice(2), env = process.env) {
-  if (!Array.isArray(argv)) {
-    throw new Error("argv must be an array");
-  }
   if (argv.includes("--help") || argv.includes("-h")) {
     return { help: true };
   }
@@ -185,7 +182,7 @@ export function parseCliArgs(argv = process.argv.slice(2), env = process.env) {
   }
   const initialIssuer = initialIssuerRaw ? initialIssuerRaw.toLowerCase() : null;
 
-  const rpcUrl = getVal("--rpc", env?.RPC_URL || "https://bsc-rpc.publicnode.com");
+  const rpcUrl = getVal("--rpc", env.RPC_URL || "https://bsc-rpc.publicnode.com");
   validateHttpUrl(rpcUrl);
 
   const out = getVal("--out", null);
@@ -257,17 +254,8 @@ export function replayRegistryEvents(events, opts = {}) {
   if (initialIssuer !== null && typeof initialIssuer !== "string") {
     throw new Error("initialIssuer must be a string or null");
   }
-  if (initialIssuer !== null && !isAddress(initialIssuer)) {
-    throw new Error("initialIssuer must be a 0x40-hex address");
-  }
-  if (initialEpoch !== undefined && (!Number.isSafeInteger(initialEpoch) || initialEpoch < 1)) {
-    throw new Error("initialEpoch must be a positive integer");
-  }
-  if (onChainEpoch !== null && onChainEpoch !== undefined && (!Number.isSafeInteger(onChainEpoch) || onChainEpoch < 1)) {
-    throw new Error("onChainEpoch must be a positive integer");
-  }
   let issuer = initialIssuer ? initialIssuer.toLowerCase() : null;
-  let issuerEpoch = initialEpoch ?? 1;
+  let issuerEpoch = Number.isInteger(initialEpoch) && initialEpoch >= 1 ? initialEpoch : 1;
   let issuerRotations = 0;
   let owner = null;
   let pendingOwner = null;
@@ -302,34 +290,40 @@ export function replayRegistryEvents(events, opts = {}) {
     }
   };
 
+  const requireEventId = (e) => {
+    if (typeof e.id !== "string" || e.id.trim() === "") {
+      throw new Error(`${e.event} event missing valid id`);
+    }
+    return e.id.toLowerCase();
+  };
+  const normAddr = (v) => (typeof v === "string" ? v.toLowerCase() : (v ?? null));
+
   for (const e of events) {
     if (!e || typeof e !== "object") {
       throw new Error("event entry must be an object");
     }
-    if (typeof e.event !== "string" || e.event === "") {
-      throw new Error("event entry must have a non-empty event name");
-    }
     if (e.event in eventCounts) eventCounts[e.event]++;
 
     if (e.event === "OwnershipTransferred") {
-      owner = e.newOwner;
+      owner = normAddr(e.newOwner);
       pendingOwner = null;
     } else if (e.event === "OwnershipTransferStarted") {
-      pendingOwner = e.newOwner;
+      pendingOwner = normAddr(e.newOwner);
     } else if (e.event === "IssuerChanged") {
-      issuer = e.issuer;
+      issuer = normAddr(e.issuer);
       issuerEpoch = e.epoch;
       issuerRotations++;
       invalidateStaleEpochOffers(e);
     } else if (e.event === "EnrollmentOffered") {
+      const id = requireEventId(e);
       if (Number.isInteger(e.epoch) && e.epoch > issuerEpoch) {
         issuerEpoch = e.epoch;
         invalidateStaleEpochOffers(e);
       }
-      if (offers.has(e.id)) dropOffer(e.id, "replaced", e);
-      offers.set(e.id, {
-        id: e.id,
-        controller: e.controller,
+      if (offers.has(id)) dropOffer(id, "replaced", e);
+      offers.set(id, {
+        id,
+        controller: normAddr(e.controller),
         kind: e.kind,
         kindCode: e.kindCode,
         validUntil: e.validUntil,
@@ -338,14 +332,15 @@ export function replayRegistryEvents(events, opts = {}) {
         txHash: e.txHash
       });
     } else if (e.event === "Registered") {
+      const id = requireEventId(e);
       if (Number.isInteger(e.epoch) && e.epoch > issuerEpoch) {
         issuerEpoch = e.epoch;
         invalidateStaleEpochOffers(e);
       }
-      offers.delete(e.id);
-      records.set(e.id, {
-        id: e.id,
-        controller: e.controller,
+      offers.delete(id);
+      records.set(id, {
+        id,
+        controller: normAddr(e.controller),
         kind: e.kind,
         kindCode: e.kindCode,
         validUntil: e.validUntil,
@@ -356,13 +351,46 @@ export function replayRegistryEvents(events, opts = {}) {
         txHash: e.txHash
       });
     } else if (e.event === "Revoked") {
-      const r = records.get(e.id);
-      if (r) { r.revoked = true; r.suspended = false; }
-      dropOffer(e.id, "revoked", e);
+      const id = requireEventId(e);
+      const r = records.get(id);
+      if (r) {
+        r.revoked = true;
+        r.suspended = false;
+      } else {
+        records.set(id, {
+          id,
+          controller: null,
+          kind: null,
+          kindCode: null,
+          validUntil: null,
+          epoch: null,
+          revoked: true,
+          suspended: false,
+          blockNumber: e.blockNumber ?? null,
+          txHash: e.txHash ?? null
+        });
+      }
+      dropOffer(id, "revoked", e);
     } else if (e.event === "Suspended") {
-      const r = records.get(e.id);
-      if (r) r.suspended = true;
-      dropOffer(e.id, "suspended", e);
+      const id = requireEventId(e);
+      const r = records.get(id);
+      if (r) {
+        r.suspended = true;
+      } else {
+        records.set(id, {
+          id,
+          controller: null,
+          kind: null,
+          kindCode: null,
+          validUntil: null,
+          epoch: null,
+          revoked: false,
+          suspended: true,
+          blockNumber: e.blockNumber ?? null,
+          txHash: e.txHash ?? null
+        });
+      }
+      dropOffer(id, "suspended", e);
     } else if (e.event === "Unknown") {
       unknownEvents.push({
         topic0: e.topic0 ?? null,
@@ -485,11 +513,28 @@ function redactRpcSecrets(text, rpcUrl, sanitized) {
   let out = text.split(rpcUrl).join(sanitized);
   try {
     const u = new URL(rpcUrl);
+    if (u.href !== rpcUrl) {
+      out = out.split(u.href).join(sanitized);
+    }
     if (u.username !== "" || u.password !== "") {
-      const auth = `${u.username}:${u.password}@`;
+      const auth = u.password !== "" ? `${u.username}:${u.password}@` : `${u.username}@`;
       out = out.split(auth).join("***@");
-      const decodedAuth = `${decodeURIComponent(u.username)}:${decodeURIComponent(u.password)}@`;
+      const decodedAuth = u.password !== ""
+        ? `${decodeURIComponent(u.username)}:${decodeURIComponent(u.password)}@`
+        : `${decodeURIComponent(u.username)}@`;
       if (decodedAuth !== auth) out = out.split(decodedAuth).join("***@");
+    }
+    const redactedPath = u.pathname.replace(/\/(v2|v3|apikey|api-key)\/[^/]+/gi, "/$1/***");
+    const queryKeys = [...u.searchParams.keys()];
+    const redactedQuery = queryKeys.length > 0
+      ? "?" + queryKeys.map(k => `${encodeURIComponent(k)}=***`).join("&")
+      : "";
+    if (u.search !== "" && u.pathname + u.search !== redactedPath + redactedQuery) {
+      out = out.split(u.pathname + u.search).join(redactedPath + redactedQuery);
+      out = out.split(u.search).join(redactedQuery);
+    }
+    if (redactedPath !== u.pathname) {
+      out = out.split(u.pathname).join(redactedPath);
     }
   } catch {
     // rpcUrl already validated; ignore if unparseable
@@ -510,7 +555,10 @@ function sanitizeRpcError(err, rpcUrl) {
   if (!err || !rpcUrl) return err;
   const sanitized = sanitizeRpcUrl(rpcUrl);
   const seen = new Set();
-  for (let cur = err; cur && typeof cur === "object" && !seen.has(cur); cur = cur.cause) {
+  const queue = [err];
+  while (queue.length > 0) {
+    const cur = queue.shift();
+    if (!cur || typeof cur !== "object" || seen.has(cur)) continue;
     seen.add(cur);
     if (typeof cur.message === "string") {
       const nextMsg = redactRpcSecrets(cur.message, rpcUrl, sanitized);
@@ -526,6 +574,12 @@ function sanitizeRpcError(err, rpcUrl) {
     if (typeof cur.stack === "string") {
       const nextStack = redactRpcSecrets(cur.stack, rpcUrl, sanitized);
       if (nextStack !== cur.stack) trySetProp(cur, "stack", nextStack);
+    }
+    if (cur.cause && typeof cur.cause === "object") queue.push(cur.cause);
+    if (Array.isArray(cur.errors)) {
+      for (const inner of cur.errors) {
+        if (inner && typeof inner === "object") queue.push(inner);
+      }
     }
   }
   return err;
@@ -592,22 +646,20 @@ export function isRangeLimitError(err) {
 }
 
 export async function mapWithConcurrency(items, limit, fn) {
-  if (!Array.isArray(items)) {
-    throw new Error("items must be an array");
-  }
-  if (!Number.isSafeInteger(limit) || limit < 1) {
-    throw new Error("concurrency limit must be a positive integer");
-  }
-  if (typeof fn !== "function") {
-    throw new Error("worker callback must be a function");
-  }
   const concurrency = Math.max(1, Math.min(limit, items.length || 1));
   const results = new Array(items.length);
   let next = 0;
+  let failed = false;
   const worker = async () => {
-    while (next < items.length) {
+    while (!failed && next < items.length) {
       const idx = next++;
-      results[idx] = await fn(items[idx], idx);
+      try {
+        results[idx] = await fn(items[idx], idx);
+      } catch (err) {
+        // Promise.all rejects immediately, but other workers may still be in flight.
+        failed = true;
+        throw err;
+      }
     }
   };
   await Promise.all(Array.from({ length: concurrency }, worker));
@@ -616,18 +668,6 @@ export async function mapWithConcurrency(items, limit, fn) {
 
 export async function getLogsAdaptive(rpcUrl, contract, from, to, out, opts = {}) {
   const { maxLogs = DEFAULT_MAX_LOGS, rpcFn = rpc, ...rpcOpts } = opts ?? {};
-  if (!isAddress(contract)) {
-    throw new Error("contract must be a 0x40-hex address");
-  }
-  if (!Number.isSafeInteger(from) || from < 0 || !Number.isSafeInteger(to) || to < from) {
-    throw new Error("from and to must be non-negative safe integers with from <= to");
-  }
-  if (!Array.isArray(out)) {
-    throw new Error("out must be an array");
-  }
-  if (!Number.isSafeInteger(maxLogs) || maxLogs < 1) {
-    throw new Error("maxLogs must be a positive safe integer");
-  }
   try {
     const logs = await rpcFn(rpcUrl, "eth_getLogs", [{ address: contract, fromBlock: hex(from), toBlock: hex(to) }], rpcOpts);
     if (!Array.isArray(logs)) {
@@ -640,8 +680,15 @@ export async function getLogsAdaptive(rpcUrl, contract, from, to, out, opts = {}
   } catch (e) {
     if (!isRangeLimitError(e) || to <= from) throw e;
     const mid = Math.floor((from + to) / 2);
-    await getLogsAdaptive(rpcUrl, contract, from, mid, out, opts);
-    await getLogsAdaptive(rpcUrl, contract, mid + 1, to, out, opts);
+    const startLength = out.length;
+    try {
+      await getLogsAdaptive(rpcUrl, contract, from, mid, out, opts);
+      await getLogsAdaptive(rpcUrl, contract, mid + 1, to, out, opts);
+    } catch (err) {
+      // A retry of this range must not duplicate logs from successful subranges.
+      out.length = startLength;
+      throw err;
+    }
   }
 }
 
@@ -650,9 +697,6 @@ const isAddress = v => /^0x[0-9a-fA-F]{40}$/.test(String(v ?? ""));
 const VALUE_FLAGS = new Set(["--contract", "--rpc", "--from-block", "--to-block", "--initial-issuer", "--now", "--out"]);
 
 export function parseArgs(argv = process.argv.slice(2), env = process.env) {
-  if (!Array.isArray(argv)) {
-    throw new Error("argv must be an array");
-  }
   if (argv.includes("--help") || argv.includes("-h")) return { help: true };
 
   const seen = new Set();
@@ -693,7 +737,7 @@ export function parseArgs(argv = process.argv.slice(2), env = process.env) {
     throw new Error("--initial-issuer must be a 0x40-hex address");
   }
 
-  const rpcUrl = take("--rpc", env?.RPC_URL || "https://bsc-rpc.publicnode.com");
+  const rpcUrl = take("--rpc", env.RPC_URL || "https://bsc-rpc.publicnode.com");
   let parsedRpc;
   try {
     parsedRpc = new URL(rpcUrl);
@@ -733,34 +777,18 @@ export function parseArgs(argv = process.argv.slice(2), env = process.env) {
   };
 }
 
-export function buildStatsReport(params) {
-  if (!params || typeof params !== "object") {
-    throw new Error("report params must be an object");
-  }
-  const {
-    rpcUrl,
-    chainId,
-    contract,
-    fromBlock,
-    toBlock,
-    onChainSnapshot,
-    events,
-    nowSec,
-    initialIssuer = null,
-    generatedAt = new Date().toISOString()
-  } = params;
-  if (!isAddress(contract)) {
-    throw new Error("contract must be a 0x40-hex address");
-  }
-  if (!Number.isSafeInteger(chainId) || chainId < 0) {
-    throw new Error("chainId must be a non-negative safe integer");
-  }
-  if (!Number.isSafeInteger(fromBlock) || fromBlock < 0 || !Number.isSafeInteger(toBlock) || toBlock < fromBlock) {
-    throw new Error("fromBlock and toBlock must be non-negative safe integers with fromBlock <= toBlock");
-  }
-  if (!onChainSnapshot || typeof onChainSnapshot !== "object") {
-    throw new Error("onChainSnapshot must be an object");
-  }
+export function buildStatsReport({
+  rpcUrl,
+  chainId,
+  contract,
+  fromBlock,
+  toBlock,
+  onChainSnapshot,
+  events,
+  nowSec,
+  initialIssuer = null,
+  generatedAt = new Date().toISOString()
+}) {
   // If no explicit initialIssuer was given and on-chain issuerEpoch is still 1 (never rotated),
   // onChainSnapshot.issuer is the initial issuer.
   const effectiveInitialIssuer =

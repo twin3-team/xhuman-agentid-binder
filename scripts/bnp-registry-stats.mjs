@@ -143,9 +143,6 @@ Options:
   -h, --help               Show this help message`;
 
 export function parseCliArgs(argv = process.argv.slice(2), env = process.env) {
-  if (!Array.isArray(argv)) {
-    throw new Error("argv must be an array");
-  }
   if (argv.includes("--help") || argv.includes("-h")) {
     return { help: true };
   }
@@ -185,7 +182,7 @@ export function parseCliArgs(argv = process.argv.slice(2), env = process.env) {
   }
   const initialIssuer = initialIssuerRaw ? initialIssuerRaw.toLowerCase() : null;
 
-  const rpcUrl = getVal("--rpc", env?.RPC_URL || "https://bsc-rpc.publicnode.com");
+  const rpcUrl = getVal("--rpc", env.RPC_URL || "https://bsc-rpc.publicnode.com");
   validateHttpUrl(rpcUrl);
 
   const out = getVal("--out", null);
@@ -299,12 +296,6 @@ export function replayRegistryEvents(events, opts = {}) {
     }
     return e.id.toLowerCase();
   };
-  const requireEventInt = (val, label, min = 0) => {
-    if (!Number.isSafeInteger(val) || val < min) {
-      throw new Error(`${label} must be a safe integer >= ${min}`);
-    }
-    return val;
-  };
   const normAddr = (v) => (typeof v === "string" ? v.toLowerCase() : (v ?? null));
 
   for (const e of events) {
@@ -319,17 +310,17 @@ export function replayRegistryEvents(events, opts = {}) {
     } else if (e.event === "OwnershipTransferStarted") {
       pendingOwner = normAddr(e.newOwner);
     } else if (e.event === "IssuerChanged") {
-      const epoch = requireEventInt(e.epoch, "IssuerChanged event epoch", 1);
+      if (!Number.isInteger(e.epoch) || e.epoch < 1) {
+        throw new Error("IssuerChanged event missing valid epoch");
+      }
       issuer = normAddr(e.issuer);
-      issuerEpoch = epoch;
+      issuerEpoch = e.epoch;
       issuerRotations++;
       invalidateStaleEpochOffers(e);
     } else if (e.event === "EnrollmentOffered") {
       const id = requireEventId(e);
-      const validUntil = requireEventInt(e.validUntil, "EnrollmentOffered event validUntil", 0);
-      const epoch = requireEventInt(e.epoch, "EnrollmentOffered event epoch", 1);
-      if (epoch > issuerEpoch) {
-        issuerEpoch = epoch;
+      if (Number.isInteger(e.epoch) && e.epoch > issuerEpoch) {
+        issuerEpoch = e.epoch;
         invalidateStaleEpochOffers(e);
       }
       if (offers.has(id)) dropOffer(id, "replaced", e);
@@ -338,17 +329,15 @@ export function replayRegistryEvents(events, opts = {}) {
         controller: normAddr(e.controller),
         kind: e.kind,
         kindCode: e.kindCode,
-        validUntil,
-        epoch,
+        validUntil: e.validUntil,
+        epoch: e.epoch,
         blockNumber: e.blockNumber,
         txHash: e.txHash
       });
     } else if (e.event === "Registered") {
       const id = requireEventId(e);
-      const validUntil = requireEventInt(e.validUntil, "Registered event validUntil", 0);
-      const epoch = requireEventInt(e.epoch, "Registered event epoch", 1);
-      if (epoch > issuerEpoch) {
-        issuerEpoch = epoch;
+      if (Number.isInteger(e.epoch) && e.epoch > issuerEpoch) {
+        issuerEpoch = e.epoch;
         invalidateStaleEpochOffers(e);
       }
       offers.delete(id);
@@ -357,8 +346,8 @@ export function replayRegistryEvents(events, opts = {}) {
         controller: normAddr(e.controller),
         kind: e.kind,
         kindCode: e.kindCode,
-        validUntil,
-        epoch,
+        validUntil: e.validUntil,
+        epoch: e.epoch,
         revoked: false,
         suspended: false,
         blockNumber: e.blockNumber,
@@ -711,7 +700,6 @@ const isAddress = v => /^0x[0-9a-fA-F]{40}$/.test(String(v ?? ""));
 const VALUE_FLAGS = new Set(["--contract", "--rpc", "--from-block", "--to-block", "--initial-issuer", "--now", "--out"]);
 
 export function parseArgs(argv = process.argv.slice(2), env = process.env) {
-  if (!Array.isArray(argv)) throw new Error("argv must be an array");
   if (argv.includes("--help") || argv.includes("-h")) return { help: true };
 
   const seen = new Set();
@@ -752,7 +740,7 @@ export function parseArgs(argv = process.argv.slice(2), env = process.env) {
     throw new Error("--initial-issuer must be a 0x40-hex address");
   }
 
-  const rpcUrl = take("--rpc", env?.RPC_URL || "https://bsc-rpc.publicnode.com");
+  const rpcUrl = take("--rpc", env.RPC_URL || "https://bsc-rpc.publicnode.com");
   let parsedRpc;
   try {
     parsedRpc = new URL(rpcUrl);
@@ -792,40 +780,18 @@ export function parseArgs(argv = process.argv.slice(2), env = process.env) {
   };
 }
 
-export function buildStatsReport(params) {
-  if (!params || typeof params !== "object" || Array.isArray(params)) {
-    throw new Error("params must be an object");
-  }
-  const {
-    rpcUrl,
-    chainId,
-    contract,
-    fromBlock,
-    toBlock,
-    onChainSnapshot: snapshot,
-    events,
-    nowSec,
-    initialIssuer = null,
-    generatedAt = new Date().toISOString()
-  } = params;
-  if (!Number.isSafeInteger(chainId) || chainId < 0) {
-    throw new Error("chainId must be a non-negative safe integer");
-  }
-  if (typeof contract !== "string" || !isAddress(contract)) {
-    throw new Error("contract must be a 0x40-hex address");
-  }
-  if (!Number.isSafeInteger(fromBlock) || fromBlock < 0) {
-    throw new Error("fromBlock must be a non-negative safe integer");
-  }
-  if (!Number.isSafeInteger(toBlock) || toBlock < fromBlock) {
-    throw new Error("toBlock must be a safe integer >= fromBlock");
-  }
-  if (initialIssuer !== null && (typeof initialIssuer !== "string" || !isAddress(initialIssuer))) {
-    throw new Error("initialIssuer must be a 0x40-hex address or null");
-  }
-  if (typeof generatedAt !== "string" || generatedAt.trim() === "") {
-    throw new Error("generatedAt must be a non-empty string");
-  }
+export function buildStatsReport({
+  rpcUrl,
+  chainId,
+  contract,
+  fromBlock,
+  toBlock,
+  onChainSnapshot: snapshot,
+  events,
+  nowSec,
+  initialIssuer = null,
+  generatedAt = new Date().toISOString()
+}) {
   if (!snapshot || typeof snapshot !== "object" || Array.isArray(snapshot)) {
     throw new Error("onChainSnapshot must be an object");
   }

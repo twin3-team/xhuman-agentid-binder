@@ -389,6 +389,7 @@ test("E2E CLI scans JSON-RPC, bisects wide log ranges, infers initialIssuer, and
     }
   ];
   const timestamps = { 10: 1000, 11: 1100, 20: 1500, 25: 2000 };
+  const snapshotCalls = [];
   let ethGetLogsCalls = 0;
 
   const server = http.createServer((req, res) => {
@@ -408,6 +409,7 @@ test("E2E CLI scans JSON-RPC, bisects wide log ranges, infers initialIssuer, and
         return reply({ timestamp: hex(timestamps[bn] ?? 2000) });
       }
       if (method === "eth_call") {
+        snapshotCalls.push(params[1]);
         const sel = params[0]?.data;
         if (sel === SEL.owner) return reply(addrTopic(OWNER));
         if (sel === SEL.issuer) return reply(addrTopic(ISSUER_1));
@@ -475,6 +477,27 @@ test("E2E CLI scans JSON-RPC, bisects wide log ranges, infers initialIssuer, and
     assert.equal(stdoutReport.counts.activeRecords, 0);
     assert.equal(stdoutReport.counts.expiredRecords, 1);
     assert.equal(stdoutReport.counts.pendingAcceptableOffers, 1);
+
+    // 3) Historical snapshots immediately before and at registration.
+    // The later Enterprise offer at block 20 must appear in neither report.
+    for (const [target, timestamp, active, pending] of [[10, 1000, 0, 1], [11, 1100, 1, 0]]) {
+      const start = snapshotCalls.length;
+      const { stdout, stderr } = await runCli([
+        "--contract", CONTRACT, "--rpc", rpcUrl,
+        "--from-block", "10", "--to-block", String(target)
+      ]);
+      const historical = JSON.parse(stdout);
+      assert.deepEqual(historical.scannedBlocks, { from: 10, to: target });
+      assert.equal(historical.nowSec, timestamp);
+      assert.deepEqual(snapshotCalls.slice(start), Array(3).fill(hex(target)));
+      assert.equal(historical.counts.offersEmitted, 1);
+      assert.equal(historical.counts.activeHuman, active);
+      assert.equal(historical.counts.pendingAcceptableOffers, pending);
+      assert.deepEqual(historical.pendingAcceptableOffers.map(o => o.id), pending ? [idH] : []);
+      assert.deepEqual(historical.records.map(r => [r.id, r.status]), active ? [[idH, "active"]] : []);
+      assert.ok(stderr.startsWith(`active=${active} (human=${active}, enterprise=0)`));
+      assert.ok(stderr.includes(`pendingOffers=${pending} silentInvalid=0`));
+    }
   } finally {
     server.close();
     rmSync(dir, { recursive: true, force: true });

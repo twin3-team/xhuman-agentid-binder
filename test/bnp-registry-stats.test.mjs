@@ -921,6 +921,7 @@ test("E2E CLI caches block timestamps, reuses toBlock & log.blockTimestamp, and 
   ];
 
   const blockFetchCounts = new Map();
+  let historyAvailable = true;
   let getLogsCalls = 0;
   let failGetLogsNonRange = false;
 
@@ -938,6 +939,7 @@ test("E2E CLI caches block timestamps, reuses toBlock & log.blockTimestamp, and 
       if (method === "eth_getBlockByNumber") {
         const bn = Number(BigInt(params[0]));
         blockFetchCounts.set(bn, (blockFetchCounts.get(bn) ?? 0) + 1);
+        if (!historyAvailable && bn < 25) return reply(null);
         return reply({ timestamp: "0x" + (bn === 25 ? 2000 : 1000).toString(16) });
       }
       if (method === "eth_call") {
@@ -969,6 +971,16 @@ test("E2E CLI caches block timestamps, reuses toBlock & log.blockTimestamp, and 
     assert.equal(blockFetchCounts.get(25), 1);
     assert.equal(blockFetchCounts.get(10), 1);
     assert.equal(blockFetchCounts.get(12), undefined);
+
+    // Only the second log in block 10 includes its time. Historical blocks are now unavailable.
+    logs[1].blockTimestamp = "0x3e8";
+    historyAvailable = false;
+    blockFetchCounts.clear();
+    const mixed = await execFileAsync(process.execPath, [
+      SCRIPT_PATH, "--contract", contract, "--rpc", rpcUrl, "--from-block", "0", "--to-block", "25"
+    ], { encoding: "utf8" });
+    assert.deepEqual(JSON.parse(mixed.stdout).counts, report.counts);
+    assert.deepEqual([...blockFetchCounts], [[25, 1]]);
 
     getLogsCalls = 0;
     failGetLogsNonRange = true;

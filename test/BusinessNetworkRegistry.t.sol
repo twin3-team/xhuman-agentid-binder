@@ -11,6 +11,12 @@ contract BusinessNetworkRegistryTest is Test {
     bytes32 h = bytes32(uint256(100));
     bytes32 e = bytes32(uint256(101));
 
+    event IssuerChanged(address indexed issuer, uint64 epoch);
+    event EnrollmentOffered(bytes32 indexed id, address indexed controller, BusinessNetworkRegistry.Kind kind, uint64 validUntil, uint64 epoch);
+    event Registered(bytes32 indexed id, address indexed controller, BusinessNetworkRegistry.Kind kind, uint64 validUntil, uint64 epoch);
+    event Revoked(bytes32 indexed id);
+    event Suspended(bytes32 indexed id);
+
     function setUp() public {
         r = new BusinessNetworkRegistry(address(this), issuer);
     }
@@ -132,5 +138,190 @@ contract BusinessNetworkRegistryTest is Test {
         vm.prank(human);
         r.acceptEnrollment(h, BusinessNetworkRegistry.Kind.Human, extended, epoch);
         assertTrue(r.isActive(h));
+    }
+
+    function testConstructorAndOwnershipControls() public {
+        assertEq(r.owner(), address(this));
+        assertEq(r.issuer(), issuer);
+        assertEq(r.issuerEpoch(), 1);
+
+        vm.expectRevert(BusinessNetworkRegistry.Invalid.selector);
+        new BusinessNetworkRegistry(address(this), address(0));
+
+        vm.expectRevert(BusinessNetworkRegistry.Denied.selector);
+        r.renounceOwnership();
+
+        vm.prank(human);
+        vm.expectRevert(abi.encodeWithSignature("OwnableUnauthorizedAccount(address)", human));
+        r.renounceOwnership();
+
+        address nextOwner = address(15);
+        r.transferOwnership(nextOwner);
+        assertEq(r.owner(), address(this));
+        vm.prank(nextOwner);
+        r.acceptOwnership();
+        assertEq(r.owner(), nextOwner);
+
+        vm.expectRevert(abi.encodeWithSignature("OwnableUnauthorizedAccount(address)", address(this)));
+        r.setIssuer(address(16));
+
+        vm.prank(nextOwner);
+        r.setIssuer(address(16));
+        assertEq(r.issuer(), address(16));
+        assertEq(r.issuerEpoch(), 2);
+    }
+
+    function testSetIssuerValidationAndEvents() public {
+        vm.expectRevert(BusinessNetworkRegistry.Invalid.selector);
+        r.setIssuer(address(0));
+
+        vm.expectRevert(BusinessNetworkRegistry.Invalid.selector);
+        r.setIssuer(issuer);
+
+        address nextIssuer = address(14);
+        vm.expectEmit(true, false, false, true);
+        emit IssuerChanged(nextIssuer, 2);
+        r.setIssuer(nextIssuer);
+        assertEq(r.issuer(), nextIssuer);
+        assertEq(r.issuerEpoch(), 2);
+    }
+
+    function testOfferValidationAndBoundaries() public {
+        uint64 validUntil = uint64(block.timestamp + 7 days);
+
+        vm.prank(issuer);
+        vm.expectRevert(BusinessNetworkRegistry.Invalid.selector);
+        r.offerEnrollment(bytes32(0), human, BusinessNetworkRegistry.Kind.Human, validUntil);
+
+        vm.prank(issuer);
+        vm.expectRevert(BusinessNetworkRegistry.Invalid.selector);
+        r.offerEnrollment(h, address(0), BusinessNetworkRegistry.Kind.Human, validUntil);
+
+        vm.prank(issuer);
+        vm.expectRevert(BusinessNetworkRegistry.Invalid.selector);
+        r.offerEnrollment(h, human, BusinessNetworkRegistry.Kind.None, validUntil);
+
+        vm.prank(issuer);
+        vm.expectRevert(BusinessNetworkRegistry.Invalid.selector);
+        r.offerEnrollment(h, human, BusinessNetworkRegistry.Kind.Human, uint64(block.timestamp));
+
+        vm.prank(issuer);
+        vm.expectRevert(BusinessNetworkRegistry.Invalid.selector);
+        r.offerEnrollment(h, human, BusinessNetworkRegistry.Kind.Human, uint64(block.timestamp + 365 days + 1));
+
+        uint64 maxValidUntil = uint64(block.timestamp + 365 days);
+        vm.expectEmit(true, true, false, true);
+        emit EnrollmentOffered(h, human, BusinessNetworkRegistry.Kind.Human, maxValidUntil, 1);
+        offer(h, human, BusinessNetworkRegistry.Kind.Human, maxValidUntil);
+
+        vm.expectEmit(true, true, false, true);
+        emit Registered(h, human, BusinessNetworkRegistry.Kind.Human, maxValidUntil, 1);
+        vm.prank(human);
+        r.acceptEnrollment(h, BusinessNetworkRegistry.Kind.Human, maxValidUntil, 1);
+        assertTrue(r.isActive(h));
+
+        // Existing record cannot be re-offered to a different controller or kind.
+        vm.prank(issuer);
+        vm.expectRevert(BusinessNetworkRegistry.AlreadyRegistered.selector);
+        r.offerEnrollment(h, company, BusinessNetworkRegistry.Kind.Human, maxValidUntil);
+
+        vm.prank(issuer);
+        vm.expectRevert(BusinessNetworkRegistry.AlreadyRegistered.selector);
+        r.offerEnrollment(h, human, BusinessNetworkRegistry.Kind.Enterprise, maxValidUntil);
+    }
+
+    function testAcceptValidationAndRenewalPaths() public {
+        uint64 epoch = r.issuerEpoch();
+
+        // No pending offer reverts Denied.
+        vm.prank(human);
+        vm.expectRevert(BusinessNetworkRegistry.Denied.selector);
+        r.acceptEnrollment(h, BusinessNetworkRegistry.Kind.Human, uint64(block.timestamp + 1 days), epoch);
+
+        // Offer expired at exact timestamp boundary reverts Invalid.
+        uint64 shortExpiry = uint64(block.timestamp + 2 days);
+        offer(h, human, BusinessNetworkRegistry.Kind.Human, shortExpiry);
+        vm.warp(shortExpiry);
+        vm.prank(human);
+        vm.expectRevert(BusinessNetworkRegistry.Invalid.selector);
+        r.acceptEnrollment(h, BusinessNetworkRegistry.Kind.Human, shortExpiry, epoch);
+
+        // Enroll normally, then test valid extended renewal and post-expiry re-enrollment.
+        enroll(h, human, BusinessNetworkRegistry.Kind.Human);
+        (, , uint64 currentValidUntil, , , ) = r.records(h);
+
+        uint64 extended = currentValidUntil + 30 days;
+        offer(h, human, BusinessNetworkRegistry.Kind.Human, extended);
+        vm.prank(human);
+        r.acceptEnrollment(h, BusinessNetworkRegistry.Kind.Human, extended, epoch);
+        (, , uint64 afterExtend, , , ) = r.records(h);
+        assertEq(afterExtend, extended);
+
+        // Exact expiry boundary makes isActive false; expired record can re-enroll.
+        vm.warp(extended);
+        assertFalse(r.isActive(h));
+        enroll(h, human, BusinessNetworkRegistry.Kind.Human);
+        assertTrue(r.isActive(h));
+    }
+
+    function testRevokeSuspendInvalidStatesAndOfferCleanup() public {
+        // Non-existent record reverts Invalid on revoke and suspend.
+        vm.prank(human);
+        vm.expectRevert(BusinessNetworkRegistry.Invalid.selector);
+        r.revoke(h);
+
+        vm.prank(issuer);
+        vm.expectRevert(BusinessNetworkRegistry.Invalid.selector);
+        r.suspend(h);
+
+        enroll(h, human, BusinessNetworkRegistry.Kind.Human);
+        (, , uint64 origValidUntil, , , ) = r.records(h);
+
+        // Create a pending renewal offer, then suspend: event emitted and pending offer cleared.
+        uint64 renewal = origValidUntil + 10 days;
+        offer(h, human, BusinessNetworkRegistry.Kind.Human, renewal);
+        vm.expectEmit(true, false, false, false);
+        emit Suspended(h);
+        vm.prank(issuer);
+        r.suspend(h);
+
+        // Double suspend reverts Invalid.
+        vm.prank(issuer);
+        vm.expectRevert(BusinessNetworkRegistry.Invalid.selector);
+        r.suspend(h);
+
+        // Pre-suspension offer was deleted.
+        uint64 epoch = r.issuerEpoch();
+        vm.prank(human);
+        vm.expectRevert(BusinessNetworkRegistry.Denied.selector);
+        r.acceptEnrollment(h, BusinessNetworkRegistry.Kind.Human, renewal, epoch);
+
+        // Suspended record can reinstate with shorter future terms than original validUntil.
+        uint64 shorterFuture = uint64(block.timestamp + 1 days);
+        offer(h, human, BusinessNetworkRegistry.Kind.Human, shorterFuture);
+        vm.prank(human);
+        r.acceptEnrollment(h, BusinessNetworkRegistry.Kind.Human, shorterFuture, epoch);
+        assertTrue(r.isActive(h));
+
+        // Create a pending renewal offer, then revoke: event emitted and pending offer cleared.
+        uint64 renewalBeforeRevoke = uint64(block.timestamp + 20 days);
+        offer(h, human, BusinessNetworkRegistry.Kind.Human, renewalBeforeRevoke);
+        vm.expectEmit(true, false, false, false);
+        emit Revoked(h);
+        vm.prank(human);
+        r.revoke(h);
+
+        vm.prank(human);
+        vm.expectRevert(BusinessNetworkRegistry.Denied.selector);
+        r.acceptEnrollment(h, BusinessNetworkRegistry.Kind.Human, renewalBeforeRevoke, epoch);
+
+        // Double revoke and suspend after revoke both revert Invalid.
+        vm.prank(human);
+        vm.expectRevert(BusinessNetworkRegistry.Invalid.selector);
+        r.revoke(h);
+
+        vm.prank(issuer);
+        vm.expectRevert(BusinessNetworkRegistry.Invalid.selector);
+        r.suspend(h);
     }
 }

@@ -99,9 +99,9 @@ contract BusinessNetworkRegistry is Ownable2Step {
         emit Revoked(id);
     }
 
-    /// @notice Issuer-initiated suspension. Not final: the issuer cannot permanently burn
-    /// an ID, and reinstatement still requires a fresh offer plus controller acceptance,
-    /// so the issuer also cannot unilaterally restore a record.
+    /// @notice Issuer-initiated suspension. Not final: suspending a registered record does
+    /// not permanently revoke that ID, and reinstatement still requires a fresh offer plus
+    /// controller acceptance, so the issuer cannot unilaterally restore a suspended record.
     function suspend(bytes32 id) external {
         if (msg.sender != issuer) revert Denied();
         Record storage r = records[id];

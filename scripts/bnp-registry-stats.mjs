@@ -269,32 +269,61 @@ export function replayRegistryEvents(events, { nowSec = Math.floor(Date.now() / 
 }
 
 let rpcId = 0;
-async function rpc(rpcUrl, method, params, tries = 4) {
+const NON_RETRYABLE_HTTP = new Set([400, 401, 403, 404]);
+
+export async function rpc(rpcUrl, method, params, opts = {}) {
+  const { tries = 4, timeoutMs = 15_000, backoffMs = 400 } =
+    typeof opts === "number" ? { tries: opts } : opts;
+
   for (let a = 0; ; a++) {
     try {
       const res = await fetch(rpcUrl, {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ jsonrpc: "2.0", id: ++rpcId, method, params })
+        body: JSON.stringify({ jsonrpc: "2.0", id: ++rpcId, method, params }),
+        signal: AbortSignal.timeout(timeoutMs)
       });
+      if (!res.ok) {
+        const err = new Error(`RPC HTTP ${res.status} for ${method}`);
+        err.httpStatus = res.status;
+        if (NON_RETRYABLE_HTTP.has(res.status)) err.nonRetryable = true;
+        throw err;
+      }
       const j = await res.json();
-      if (j.error) throw Object.assign(new Error(j.error.message), { rpcError: j.error });
+      if (!j || typeof j !== "object") {
+        throw new Error(`Invalid JSON-RPC response for ${method}`);
+      }
+      if (j.error) {
+        throw Object.assign(new Error(j.error.message || `RPC error ${j.error.code}`), { rpcError: j.error });
+      }
+      if (j.result === undefined) {
+        throw new Error(`Missing JSON-RPC result for ${method}`);
+      }
       return j.result;
     } catch (e) {
-      if (e.rpcError || a >= tries - 1) throw e;
-      await new Promise(r => setTimeout(r, 400 * 2 ** a));
+      if (e.rpcError || e.nonRetryable || a >= tries - 1) {
+        if (e.name === "TimeoutError" || e.name === "AbortError") {
+          throw new Error(`RPC timeout after ${timeoutMs}ms for ${method}`, { cause: e });
+        }
+        throw e;
+      }
+      await new Promise(r => setTimeout(r, backoffMs * 2 ** a));
     }
   }
 }
 
-async function getLogsAdaptive(rpcUrl, contract, from, to, out) {
+export async function getLogsAdaptive(rpcUrl, contract, from, to, out, rpcOpts) {
   try {
-    out.push(...await rpc(rpcUrl, "eth_getLogs", [{ address: contract, fromBlock: hex(from), toBlock: hex(to) }]));
+    const logs = await rpc(rpcUrl, "eth_getLogs", [{ address: contract, fromBlock: hex(from), toBlock: hex(to) }], rpcOpts);
+    if (!Array.isArray(logs)) {
+      throw Object.assign(new Error("eth_getLogs returned non-array result"), { nonRetryable: true });
+    }
+    out.push(...logs);
   } catch (e) {
-    if (to <= from) throw e;
+    if (e.nonRetryable || e.rpcError?.code === -32601 || to <= from) throw e;
     const mid = Math.floor((from + to) / 2);
-    await getLogsAdaptive(rpcUrl, contract, from, mid, out);
-    await getLogsAdaptive(rpcUrl, contract, mid + 1, to, out);
+    await getLogsAdaptive(rpcUrl, contract, from, mid, out, rpcOpts);
+    await getLogsAdaptive(rpcUrl, contract, mid + 1, to, out, rpcOpts);
   }
 }
 
@@ -392,6 +421,22 @@ export function buildStatsReport({
   };
 }
 
+const requireWordResult = (res, label, contract) => {
+  if (typeof res !== "string" || !/^0x[0-9a-fA-F]{64}$/.test(res)) {
+    throw new Error(
+      `eth_call ${label} returned empty or invalid word (${String(res)}); verify --contract ${contract} is a deployed BusinessNetworkRegistry`
+    );
+  }
+  return res;
+};
+
+const requireBlock = (block, blockTag) => {
+  if (!block || typeof block !== "object" || block.timestamp == null) {
+    throw new Error(`eth_getBlockByNumber(${blockTag}) returned null or missing timestamp`);
+  }
+  return block;
+};
+
 async function main() {
   const opts = parseArgs();
   if (opts.help) {
@@ -405,14 +450,17 @@ async function main() {
   if (opts.fromBlock > toBlock) {
     throw new Error(`--from-block (${opts.fromBlock}) exceeds target block (${toBlock})`);
   }
-  const latestBlock = await rpc(opts.rpcUrl, "eth_getBlockByNumber", [hex(toBlock), false]);
+  const latestBlock = requireBlock(
+    await rpc(opts.rpcUrl, "eth_getBlockByNumber", [hex(toBlock), false]),
+    toBlock
+  );
   const nowSec = opts.nowSec ?? num(latestBlock.timestamp);
 
   const call = (sel, blockTag = hex(toBlock)) => rpc(opts.rpcUrl, "eth_call", [{ to: opts.contract, data: sel }, blockTag]);
   const [onChainOwner, onChainIssuer, onChainEpoch] = await Promise.all([
-    call(SEL.owner).then(addr),
-    call(SEL.issuer).then(addr),
-    call(SEL.issuerEpoch).then(num)
+    call(SEL.owner).then(r => addr(requireWordResult(r, "owner()", opts.contract))),
+    call(SEL.issuer).then(r => addr(requireWordResult(r, "issuer()", opts.contract))),
+    call(SEL.issuerEpoch).then(r => num(requireWordResult(r, "issuerEpoch()", opts.contract)))
   ]);
 
   const raw = [];
@@ -424,7 +472,13 @@ async function main() {
   const blockTime = {};
   for (const l of raw) {
     const bn = num(l.blockNumber);
-    if (!(bn in blockTime)) blockTime[bn] = num((await rpc(opts.rpcUrl, "eth_getBlockByNumber", [l.blockNumber, false])).timestamp);
+    if (!(bn in blockTime)) {
+      const blk = requireBlock(
+        await rpc(opts.rpcUrl, "eth_getBlockByNumber", [l.blockNumber, false]),
+        bn
+      );
+      blockTime[bn] = num(blk.timestamp);
+    }
   }
   const events = raw.map(l => decodeLog(l, blockTime[num(l.blockNumber)], null));
   const result = buildStatsReport({

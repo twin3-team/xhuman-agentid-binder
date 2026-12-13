@@ -213,6 +213,7 @@ test("parseArgs validates CLI flags, addresses, integers, and help", () => {
   assert.throws(() => parseArgs(["--contract", "0x123"]), /--contract/);
   assert.throws(() => parseArgs(["--contract", ISSUER_1, "--initial-issuer", "bad"]), /--initial-issuer/);
   assert.throws(() => parseArgs(["--contract", ISSUER_1, "--from-block", "abc"]), /--from-block/);
+  assert.throws(() => parseArgs(["--contract", ISSUER_1, "--from-block", "200", "--to-block", "100"]), /--from-block \(200\) must be <= --to-block \(100\)/);
   assert.throws(() => parseArgs(["--contract", ISSUER_1, "--to-block", "-1"]), /--to-block/);
   assert.throws(() => parseArgs(["--contract", ISSUER_1, "--now", "1.5"]), /--now/);
   assert.throws(() => parseArgs(["--contract", ISSUER_1, "--rpc"]), /requires a value/);
@@ -243,7 +244,7 @@ test("buildStatsReport emits bnp-registry-stats/v1 schema, resolves epoch-1 issu
     contract,
     fromBlock: 0,
     toBlock: 50,
-    onChainSnapshot: { owner: owner2, issuer: ISSUER_1, issuerEpoch: 1 },
+    onChainSnapshot: { owner: owner2, issuer: "0x" + ISSUER_1.slice(2).toUpperCase(), issuerEpoch: 1 },
     events: ownershipEvents,
     nowSec: 300,
     generatedAt: "2026-12-14T00:00:00.000Z"
@@ -482,4 +483,33 @@ test("E2E CLI scans JSON-RPC, bisects wide log ranges, infers initialIssuer, and
     server.close();
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("replayRegistryEvents handles partial-range epoch advancement, onChainEpoch, and initialIssuer", () => {
+  const mkOffer = (tx, bn, id, ctrl, kindCode, validUntil, epoch) => decodeLog({
+    transactionHash: tx, blockNumber: hex(bn), logIndex: "0x0",
+    topics: [TOPIC.EnrollmentOffered, id, addrTopic(ctrl)],
+    data: dataWords(kindCode, validUntil, epoch)
+  }, bn * 10);
+
+  // Partial scan starting at epoch 2 then epoch 3 without IssuerChanged in slice
+  const partialEvents = [
+    mkOffer("0xc1", 100, b32(10), HUMAN_CTRL, 1, 5000, 2),
+    mkOffer("0xc2", 101, b32(11), ENT_CTRL, 2, 5000, 3)
+  ];
+  const partial = replayRegistryEvents(partialEvents, { nowSec: 2000, initialIssuer: ISSUER_1 });
+  assert.equal(partial.diagnostics.issuerKnown, true);
+  assert.equal(partial.state.issuer, ISSUER_1);
+  assert.equal(partial.state.issuerEpoch, 3);
+  assert.equal(partial.counts.pendingAcceptableOffers, 1);
+  assert.equal(partial.pendingAcceptableOffers[0].id, b32(11));
+  assert.equal(partial.diagnostics.silentOfferInvalidationsByReason.issuer_rotated, 1);
+  assert.ok(!partial.diagnostics.warnings.some(wMsg => wMsg.includes("Initial issuer is unknown")));
+
+  // onChainEpoch ahead of scanned events invalidates epoch-3 offer
+  const ahead = replayRegistryEvents(partialEvents, { nowSec: 2000, onChainEpoch: 4 });
+  assert.equal(ahead.state.issuerEpoch, 4);
+  assert.equal(ahead.counts.pendingAcceptableOffers, 0);
+  assert.equal(ahead.counts.unacceptableStoredOffers, 1);
+  assert.equal(ahead.unacceptableOffers[0].invalidReason, "issuer_rotated");
 });

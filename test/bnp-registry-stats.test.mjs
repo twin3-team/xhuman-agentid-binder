@@ -222,3 +222,32 @@ test("decodeLog rejects malformed log inputs, timestamps, topics, and data words
   assert.throws(() => decodeLog({ topics: [TOPIC.Revoked, "0xshort"], data: "0x" }, 10), /invalid topic\[1\]/);
   assert.throws(() => decodeLog({ topics: [TOPIC.IssuerChanged, addrTopic(ISSUER_1)], data: "0x" + "zz".repeat(32) }, 10), /invalid log data/);
 });
+
+test("replayRegistryEvents handles partial-range epoch advancement, onChainEpoch, and initialIssuer", () => {
+  const mkOffer = (tx, bn, id, ctrl, kindCode, validUntil, epoch) => decodeLog({
+    transactionHash: tx, blockNumber: hex(bn), logIndex: "0x0",
+    topics: [TOPIC.EnrollmentOffered, id, addrTopic(ctrl)],
+    data: dataWords(kindCode, validUntil, epoch)
+  }, bn * 10);
+
+  // Partial scan starting at epoch 2 then epoch 3 without IssuerChanged in slice
+  const partialEvents = [
+    mkOffer("0xc1", 100, b32(10), HUMAN_CTRL, 1, 5000, 2),
+    mkOffer("0xc2", 101, b32(11), ENT_CTRL, 2, 5000, 3)
+  ];
+  const partial = replayRegistryEvents(partialEvents, { nowSec: 2000, initialIssuer: ISSUER_1 });
+  assert.equal(partial.diagnostics.issuerKnown, true);
+  assert.equal(partial.state.issuer, ISSUER_1);
+  assert.equal(partial.state.issuerEpoch, 3);
+  assert.equal(partial.counts.pendingAcceptableOffers, 1);
+  assert.equal(partial.pendingAcceptableOffers[0].id, b32(11));
+  assert.equal(partial.diagnostics.silentOfferInvalidationsByReason.issuer_rotated, 1);
+  assert.ok(!partial.diagnostics.warnings.some(wMsg => wMsg.includes("Initial issuer is unknown")));
+
+  // onChainEpoch ahead of scanned events invalidates epoch-3 offer
+  const ahead = replayRegistryEvents(partialEvents, { nowSec: 2000, onChainEpoch: 4 });
+  assert.equal(ahead.state.issuerEpoch, 4);
+  assert.equal(ahead.counts.pendingAcceptableOffers, 0);
+  assert.equal(ahead.counts.unacceptableStoredOffers, 1);
+  assert.equal(ahead.unacceptableOffers[0].invalidReason, "issuer_rotated");
+});

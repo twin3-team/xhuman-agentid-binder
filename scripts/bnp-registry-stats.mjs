@@ -167,9 +167,9 @@ export function decodeLog(l, ts = 0, from = null) {
   return e;
 }
 
-export function replayRegistryEvents(events, { nowSec = Math.floor(Date.now() / 1000), initialIssuer = null } = {}) {
+export function replayRegistryEvents(events, { nowSec = Math.floor(Date.now() / 1000), initialIssuer = null, initialEpoch = 1, onChainEpoch = null } = {}) {
   let issuer = initialIssuer ? initialIssuer.toLowerCase() : null;
-  let issuerEpoch = 1;
+  let issuerEpoch = Number.isInteger(initialEpoch) && initialEpoch >= 1 ? initialEpoch : 1;
   let issuerRotations = 0;
   let owner = null;
   let pendingOwner = null;
@@ -188,6 +188,12 @@ export function replayRegistryEvents(events, { nowSec = Math.floor(Date.now() / 
     silentInvalidations.push({ id, reason, offerEpoch: prev.epoch, offerValidUntil: prev.validUntil, atBlock: atEvent.blockNumber, txHash: atEvent.txHash });
   };
 
+  const invalidateStaleEpochOffers = (atEvent) => {
+    for (const [id, o] of [...offers.entries()]) {
+      if (o.epoch !== issuerEpoch) dropOffer(id, "issuer_rotated", atEvent);
+    }
+  };
+
   for (const e of events) {
     if (e.event in eventCounts) eventCounts[e.event]++;
 
@@ -200,10 +206,12 @@ export function replayRegistryEvents(events, { nowSec = Math.floor(Date.now() / 
       issuer = e.issuer;
       issuerEpoch = e.epoch;
       issuerRotations++;
-      for (const [id, o] of [...offers.entries()]) {
-        if (o.epoch !== issuerEpoch) dropOffer(id, "issuer_rotated", e);
-      }
+      invalidateStaleEpochOffers(e);
     } else if (e.event === "EnrollmentOffered") {
+      if (Number.isInteger(e.epoch) && e.epoch > issuerEpoch) {
+        issuerEpoch = e.epoch;
+        invalidateStaleEpochOffers(e);
+      }
       if (offers.has(e.id)) dropOffer(e.id, "replaced", e);
       offers.set(e.id, {
         id: e.id,
@@ -216,6 +224,10 @@ export function replayRegistryEvents(events, { nowSec = Math.floor(Date.now() / 
         txHash: e.txHash
       });
     } else if (e.event === "Registered") {
+      if (Number.isInteger(e.epoch) && e.epoch > issuerEpoch) {
+        issuerEpoch = e.epoch;
+        invalidateStaleEpochOffers(e);
+      }
       offers.delete(e.id);
       records.set(e.id, {
         id: e.id,
@@ -240,6 +252,10 @@ export function replayRegistryEvents(events, { nowSec = Math.floor(Date.now() / 
     }
   }
 
+  if (Number.isInteger(onChainEpoch) && onChainEpoch > issuerEpoch) {
+    issuerEpoch = onChainEpoch;
+  }
+
   // Evaluate remaining offers against nowSec and existing records (mirrors acceptEnrollment L73-L80).
   const pendingAcceptableOffers = [];
   const unacceptableOffers = [];
@@ -248,7 +264,8 @@ export function replayRegistryEvents(events, { nowSec = Math.floor(Date.now() / 
     let invalidReason = null;
     if (o.epoch !== issuerEpoch) invalidReason = "issuer_rotated";
     else if (o.validUntil <= nowSec) invalidReason = "expired";
-    else if (r && !r.revoked && !r.suspended && r.validUntil >= o.validUntil) invalidReason = "non_extending_renewal";
+    else if (r && r.revoked) invalidReason = "revoked";
+    else if (r && !r.suspended && r.validUntil >= o.validUntil) invalidReason = "non_extending_renewal";
 
     if (invalidReason) {
       reasonCounts[invalidReason]++;
@@ -395,7 +412,11 @@ async function main() {
     if (!(bn in blockTime)) blockTime[bn] = num((await rpc(rpcUrl, "eth_getBlockByNumber", [l.blockNumber, false])).timestamp);
   }
   const events = raw.map(l => decodeLog(l, blockTime[num(l.blockNumber)], null));
-  const summary = replayRegistryEvents(events, { nowSec });
+  const summary = replayRegistryEvents(events, {
+    nowSec,
+    initialIssuer: onChainEpoch === 1 ? onChainIssuer : null,
+    onChainEpoch
+  });
 
   const result = {
     schema: "bnp-registry-stats/v1",

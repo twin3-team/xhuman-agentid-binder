@@ -257,22 +257,11 @@ cd examples/third-party-agent && npm test && node src/cli.mjs verify twin3.ai   
 | Function | Caller | Purpose |
 |---|---|---|
 | `setIssuer(address next)` | `owner` | Rotates `issuer`, increments `issuerEpoch`, invalidates unaccepted offers |
-| `offerEnrollment(bytes32 id, address controller, Kind kind, uint64 validUntil)` | `issuer` | Creates/overwrites an offer (`validUntil` must be `> block.timestamp` and `<= block.timestamp + 365 days`; live unsuspended records can only be offered a strict `validUntil` extension) |
+| `offerEnrollment(bytes32 id, address controller, Kind kind, uint64 validUntil)` | `issuer` | Creates/overwrites an offer (`validUntil` must be `> block.timestamp` and `<= block.timestamp + 365 days`) |
 | `acceptEnrollment(bytes32 id, Kind expectedKind, uint64 expectedValidUntil, uint64 expectedEpoch)` | `controller` | Accepts exact inspected offer; active unsuspended records can only extend `validUntil` |
 | `isActive(bytes32 id) → bool` | any (`view`) | `true` iff registered, not `revoked`, not `suspended`, and `validUntil > block.timestamp` |
 | `suspend(bytes32 id)` | `issuer` | Non-final suspension of a non-revoked, non-suspended record |
 | `revoke(bytes32 id)` | `controller` | Final, irreversible revocation |
-
-### Reference observability script
-
-[`scripts/bnp-registry-stats.mjs`](scripts/bnp-registry-stats.mjs) is a zero-dependency (Node >= 18), read-only event-replay and observability script for `BusinessNetworkRegistry`. It scans contract logs (`eth_getLogs` + `eth_call` at the target block) and outputs a `bnp-registry-stats/v1` JSON report with active `Human` / `Enterprise` counts, expired/suspended/revoked counts, pending acceptable offers, and silently invalidated offers.
-
-```bash
-node scripts/bnp-registry-stats.mjs --contract <0x40-hex> [--rpc URL] [--from-block N] [--to-block latest|N] [--initial-issuer 0x40-hex] [--now SEC] [--out FILE]
-node --test test/bnp-registry-stats.test.mjs   # decoder, replay, CLI, and schema self-tests
-```
-
-Pass `--initial-issuer` if `issuerEpoch > 1` (the constructor sets `issuer` without emitting `IssuerChanged`).
 
 ### Reference limitations (pre-release blockers)
 

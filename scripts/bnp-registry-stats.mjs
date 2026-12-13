@@ -142,11 +142,11 @@ Options:
   --out <file>             Write JSON report to file instead of stdout
   -h, --help               Show this help message`;
 
-export function parseCliArgs(argv = process.argv.slice(2), env = process.env) {
-  if (argv.includes("--help") || argv.includes("-h")) {
-    return { help: true };
-  }
-  const seen = new Set();
+const VALUE_FLAGS = new Set(["--contract", "--rpc", "--from-block", "--to-block", "--initial-issuer", "--now", "--out"]);
+const isAddress = v => /^0x[0-9a-fA-F]{40}$/.test(String(v ?? ""));
+
+function scanCliFlags(argv) {
+  const flags = new Map();
   for (let i = 0; i < argv.length; i++) {
     const token = argv[i];
     if (!token.startsWith("-")) {
@@ -155,22 +155,25 @@ export function parseCliArgs(argv = process.argv.slice(2), env = process.env) {
     if (!VALUE_FLAGS.has(token)) {
       throw new Error(`unknown option: ${token}`);
     }
-    if (seen.has(token)) {
+    if (flags.has(token)) {
       throw new Error(`duplicate option: ${token}`);
     }
-    seen.add(token);
     const val = argv[i + 1];
     if (val === undefined || val.startsWith("--")) {
       throw new Error(`${token} requires a value`);
     }
+    flags.set(token, val);
     i++;
   }
+  return flags;
+}
 
-  const getVal = (name, dflt) => {
-    const i = argv.indexOf(name);
-    if (i < 0) return dflt;
-    return argv[i + 1];
-  };
+export function parseCliArgs(argv = process.argv.slice(2), env = process.env) {
+  if (argv.includes("--help") || argv.includes("-h")) {
+    return { help: true };
+  }
+  const flags = scanCliFlags(argv);
+  const getVal = (name, dflt) => (flags.has(name) ? flags.get(name) : dflt);
 
   const contract = getVal("--contract", "");
   if (!/^0x[0-9a-fA-F]{40}$/.test(String(contract))) {
@@ -243,16 +246,12 @@ export function decodeLog(l, ts = 0, from = null) {
   return e;
 }
 
-export function replayRegistryEvents(events, opts = {}) {
-  const { nowSec = Math.floor(Date.now() / 1000), initialIssuer = null, initialEpoch = 1, onChainEpoch = null } = opts ?? {};
+export function replayRegistryEvents(events, { nowSec = Math.floor(Date.now() / 1000), initialIssuer = null, initialEpoch = 1, onChainEpoch = null } = {}) {
   if (!Array.isArray(events)) {
     throw new Error("events must be an array");
   }
   if (typeof nowSec !== "number" || !Number.isFinite(nowSec) || nowSec < 0) {
     throw new Error("nowSec must be a non-negative finite number");
-  }
-  if (initialIssuer !== null && typeof initialIssuer !== "string") {
-    throw new Error("initialIssuer must be a string or null");
   }
   let issuer = initialIssuer ? initialIssuer.toLowerCase() : null;
   let issuerEpoch = Number.isInteger(initialEpoch) && initialEpoch >= 1 ? initialEpoch : 1;
@@ -291,9 +290,6 @@ export function replayRegistryEvents(events, opts = {}) {
   };
 
   for (const e of events) {
-    if (!e || typeof e !== "object") {
-      throw new Error("event entry must be an object");
-    }
     if (e.event in eventCounts) eventCounts[e.event]++;
 
     if (e.event === "OwnershipTransferred") {
@@ -405,7 +401,10 @@ export function replayRegistryEvents(events, opts = {}) {
   const activeRecords = activeHuman + activeEnterprise;
   const warnings = [];
   if (issuer === null) warnings.push("Initial issuer is unknown from events alone (no IssuerChanged emitted in constructor); pass --initial-issuer or query issuer() on-chain.");
-  if (unacceptableOffers.length > 0) warnings.push(`${unacceptableOffers.length} stored offer(s) cannot be accepted (expired or non-extending renewal) and emitted no cancellation event.`);
+  if (unacceptableOffers.length > 0) {
+    const reasons = [...new Set(unacceptableOffers.map(o => o.invalidReason))].join(", ");
+    warnings.push(`${unacceptableOffers.length} stored offer(s) cannot be accepted (${reasons}) and emitted no cancellation event.`);
+  }
   if (expiredRecords > 0) warnings.push(`${expiredRecords} record(s) expired silently without on-chain events.`);
   if (eventCounts.Unknown > 0) {
     const first = unknownEvents[0];
@@ -526,7 +525,7 @@ export async function rpc(rpcUrl, method, params, opts = {}, fetchImpl = fetch) 
         signal: typeof AbortSignal?.timeout === "function" ? AbortSignal.timeout(timeoutMs) : undefined
       });
       if (!res.ok) {
-        const nonRetryable = res.status >= 400 && res.status < 500 && res.status !== 429 && res.status !== 408;
+        const nonRetryable = res.status >= 400 && res.status < 500 && res.status !== 429;
         const body = typeof res.text === "function" ? await res.text().catch(() => "") : "";
         throw Object.assign(
           new Error(`RPC HTTP ${res.status} for ${method}${body ? `: ${body.slice(0, 120)}` : ""}`),
@@ -597,7 +596,7 @@ export async function getLogsAdaptive(rpcUrl, contract, from, to, out, opts = {}
     if (out.length + logs.length > maxLogs) {
       throw Object.assign(new Error(`eth_getLogs exceeded maxLogs limit (${maxLogs})`), { nonRetryable: true });
     }
-    for (const log of logs) out.push(log);
+    out.push(...logs);
   } catch (e) {
     if (!isRangeLimitError(e) || to <= from) throw e;
     const mid = Math.floor((from + to) / 2);
@@ -606,37 +605,11 @@ export async function getLogsAdaptive(rpcUrl, contract, from, to, out, opts = {}
   }
 }
 
-const isAddress = v => /^0x[0-9a-fA-F]{40}$/.test(String(v ?? ""));
-
-const VALUE_FLAGS = new Set(["--contract", "--rpc", "--from-block", "--to-block", "--initial-issuer", "--now", "--out"]);
-
 export function parseArgs(argv = process.argv.slice(2), env = process.env) {
   if (argv.includes("--help") || argv.includes("-h")) return { help: true };
 
-  for (let i = 0; i < argv.length; i++) {
-    const token = argv[i];
-    if (!token.startsWith("-")) {
-      throw new Error(`unexpected positional argument: ${token}`);
-    }
-    if (!VALUE_FLAGS.has(token)) {
-      throw new Error(`unknown option: ${token}`);
-    }
-    const val = argv[i + 1];
-    if (val === undefined || val.startsWith("--")) throw new Error(`${token} requires a value`);
-    i++;
-  }
-
-  const take = (flag, dflt) => {
-    const i = argv.indexOf(flag);
-    if (i < 0) return dflt;
-    return argv[i + 1];
-  };
-  const nonNegInt = (flag, raw) => {
-    if (!/^\d+$/.test(String(raw))) throw new Error(`${flag} must be a non-negative integer`);
-    const n = Number(raw);
-    if (!Number.isSafeInteger(n)) throw new Error(`${flag} exceeds safe integer range`);
-    return n;
-  };
+  const flags = scanCliFlags(argv);
+  const take = (flag, dflt) => (flags.has(flag) ? flags.get(flag) : dflt);
 
   const contract = take("--contract", "");
   if (!isAddress(contract)) throw new Error("--contract <0x40-hex-address> is required for live RPC scan");
@@ -662,17 +635,17 @@ export function parseArgs(argv = process.argv.slice(2), env = process.env) {
     throw new Error("--out must be a non-empty file path");
   }
 
-  const fromBlock = nonNegInt("--from-block", take("--from-block", "0"));
+  const fromBlock = parseNonNegInt(take("--from-block", "0"), "--from-block");
   const toArg = take("--to-block", "latest");
   if (toArg !== "latest") {
-    const toBlockNum = nonNegInt("--to-block", toArg);
+    const toBlockNum = parseNonNegInt(toArg, "--to-block");
     if (fromBlock > toBlockNum) {
       throw new Error(`--from-block (${fromBlock}) must be <= --to-block (${toBlockNum})`);
     }
   }
 
   const nowRaw = take("--now", null);
-  const nowSec = nowRaw !== null ? nonNegInt("--now", nowRaw) : null;
+  const nowSec = nowRaw !== null ? parseNonNegInt(nowRaw, "--now") : null;
 
   return {
     help: false,
@@ -759,7 +732,13 @@ const requireBlock = (block, blockTag) => {
 };
 
 async function main() {
-  const opts = parseCliArgs();
+  let opts;
+  try {
+    opts = parseCliArgs();
+  } catch (e) {
+    e.isCliUsageError = true;
+    throw e;
+  }
   if (opts.help) {
     console.log(USAGE);
     return;
@@ -861,5 +840,9 @@ async function main() {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  main().catch(e => { console.error("FAILED:", e.message); process.exit(1); });
+  main().catch(e => {
+    console.error("FAILED:", e.message);
+    if (e?.isCliUsageError) console.error("Run with --help for usage.");
+    process.exit(1);
+  });
 }

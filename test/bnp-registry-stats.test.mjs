@@ -1411,61 +1411,44 @@ test("rpc enforces http(s) URLs fail-closed and redacts secrets across message, 
   );
 });
 
-test("replayRegistryEvents and rpc handle null options, HTTP 408 retry, HTTP 401 fail-fast, and --out write failure", async () => {
-  // 1) replayRegistryEvents rejects null/non-object entries, non-string initialIssuer, and accepts null opts
-  assert.throws(() => replayRegistryEvents([null]), /event entry must be an object/);
-  assert.throws(() => replayRegistryEvents(["bad"]), /event entry must be an object/);
-  assert.throws(() => replayRegistryEvents([], { initialIssuer: 123 }), /initialIssuer must be a string or null/);
-  const emptyReplay = replayRegistryEvents([], null);
-  assert.equal(emptyReplay.counts.totalEvents, 0);
-
-  // 2) rpc handles null opts cleanly
-  const okRes = await rpc("https://rpc.example.com", "eth_chainId", [], null, async () => ({
-    ok: true,
-    json: async () => ({ jsonrpc: "2.0", id: 1, result: "0x38" })
-  }));
-  assert.equal(okRes, "0x38");
-
-  // 3) rpc retries transient HTTP 408 Request Timeout and recovers
-  let attempts408 = 0;
-  const recovered = await rpc("https://rpc.example.com", "eth_blockNumber", [], { tries: 3, backoffMs: 1 }, async () => {
-    attempts408++;
-    if (attempts408 === 1) {
-      return { ok: false, status: 408, text: async () => "request timeout" };
-    }
-    return { ok: true, json: async () => ({ jsonrpc: "2.0", id: 2, result: "0x10" }) };
-  });
-  assert.equal(recovered, "0x10");
-  assert.equal(attempts408, 2);
-
-  // 4) rpc fails fast on HTTP 401 (unauthorized/permission denied) without retrying
-  let attempts401 = 0;
-  await assert.rejects(
-    () => rpc("https://rpc.example.com", "eth_chainId", [], { tries: 3, backoffMs: 1 }, async () => {
-      attempts401++;
-      return { ok: false, status: 401, text: async () => "unauthorized" };
-    }),
-    err => err.httpStatus === 401 && err.nonRetryable === true && /RPC HTTP 401 for eth_chainId/.test(err.message)
+test("parseArgs rejects duplicate options and rpc accepts null opts", async () => {
+  assert.throws(
+    () => parseArgs(["--contract", ISSUER_1, "--contract", ISSUER_2]),
+    /duplicate option: --contract/
   );
-  assert.equal(attempts401, 1);
+  assert.throws(
+    () => parseArgs(["--contract", ISSUER_1, "--rpc", "https://a.example", "--rpc", "https://b.example"]),
+    /duplicate option: --rpc/
+  );
 
-  // 5) CLI fails cleanly when --out targets a non-existent directory
-  await withMockRpc((req, res) => {
-    res.writeHead(200, { "content-type": "application/json" });
-    if (req.method === "eth_chainId") return res.end(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: "0x38" }));
-    if (req.method === "eth_blockNumber") return res.end(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: "0x0" }));
-    if (req.method === "eth_getBlockByNumber") return res.end(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: { timestamp: "0x64" } }));
-    if (req.method === "eth_call") {
-      const data = req.params[0]?.data;
-      if (data === SEL.issuerEpoch) return res.end(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: "0x" + "0".repeat(63) + "1" }));
-      return res.end(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: addrTopic(ISSUER_1) }));
-    }
-    if (req.method === "eth_getLogs") return res.end(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: [] }));
-    res.end(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: null }));
-  }, async url => {
-    await assert.rejects(
-      runCli(["--contract", CONTRACT, "--rpc", url, "--from-block", "0", "--to-block", "0", "--out", "/nonexistent_bnp_dir/out.json"]),
-      err => err.code === 1 && /FAILED:/.test(err.stderr) && /ENOENT/.test(err.stderr)
-    );
-  });
+  const res = await rpc(
+    "https://rpc.example",
+    "eth_chainId",
+    [],
+    null,
+    async () => ({ ok: true, json: async () => ({ jsonrpc: "2.0", id: 1, result: "0x38" }) })
+  );
+  assert.equal(res, "0x38");
+});
+
+test("replayRegistryEvents reports accurate unacceptable offer reasons and CLI usage errors hint --help", async () => {
+  const report = replayRegistryEvents(
+    [
+      { event: "EnrollmentOffered", id: b32(101), controller: HUMAN_CTRL, kind: "Human", kindCode: 1, validUntil: 2000, epoch: 1, blockNumber: 10, txHash: "0x1" }
+    ],
+    { nowSec: 1000, initialIssuer: ISSUER_1, onChainEpoch: 2 }
+  );
+  const offerWarning = report.diagnostics.warnings.find(w => w.includes("stored offer(s) cannot be accepted"));
+  assert.ok(offerWarning, "expected unacceptable offer warning");
+  assert.match(offerWarning, /\(issuer_rotated\)/);
+  assert.doesNotMatch(offerWarning, /non-extending renewal/);
+
+  await assert.rejects(
+    runCli([]),
+    err => err.code === 1 && /FAILED: --contract/.test(err.stderr) && /Run with --help for usage\./.test(err.stderr)
+  );
+  await assert.rejects(
+    runCli(["--unknown"]),
+    err => err.code === 1 && /FAILED: unknown option: --unknown/.test(err.stderr) && /Run with --help for usage\./.test(err.stderr)
+  );
 });

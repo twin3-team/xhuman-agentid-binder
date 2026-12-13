@@ -123,7 +123,7 @@ export function replayRegistryEvents(events, { nowSec = Math.floor(Date.now() / 
   };
 
   const invalidateStaleEpochOffers = (atEvent) => {
-    for (const [id, o] of [...offers.entries()]) {
+    for (const [id, o] of offers.entries()) {
       if (o.epoch !== issuerEpoch) dropOffer(id, "issuer_rotated", atEvent);
     }
   };
@@ -314,7 +314,7 @@ async function rpc(rpcUrl, method, params, tries = 4) {
       });
       if (!res.ok) {
         const noRetry = res.status >= 400 && res.status < 500 && res.status !== 429;
-        throw Object.assign(new Error(`RPC HTTP ${res.status}`), { noRetry });
+        throw Object.assign(new Error(`RPC HTTP ${res.status}`), { httpStatus: res.status, noRetry });
       }
       const j = await res.json();
       if (!j || typeof j !== "object") throw new Error("invalid JSON-RPC response");
@@ -332,14 +332,46 @@ async function rpc(rpcUrl, method, params, tries = 4) {
   }
 }
 
-async function getLogsAdaptive(rpcUrl, contract, from, to, out) {
+const DEFAULT_BLOCK_CONCURRENCY = 8;
+const DEFAULT_MAX_LOGS = 100_000;
+const RANGE_ERROR_RE = /range|limit|exceed|too many|too wide|too large|more than|response size|timeout|window/i;
+
+export function isRangeLimitError(err) {
+  if (!err) return false;
+  if (err.httpStatus === 413 || err.httpStatus === 504) return true;
+  if (err.rpcError) {
+    if (err.rpcError.code === -32005) return true;
+    return RANGE_ERROR_RE.test(String(err.rpcError.message ?? err.message ?? ""));
+  }
+  return false;
+}
+
+export async function mapWithConcurrency(items, limit, fn) {
+  const concurrency = Math.max(1, Math.min(limit, items.length || 1));
+  const results = new Array(items.length);
+  let next = 0;
+  const worker = async () => {
+    while (next < items.length) {
+      const idx = next++;
+      results[idx] = await fn(items[idx], idx);
+    }
+  };
+  await Promise.all(Array.from({ length: concurrency }, worker));
+  return results;
+}
+
+export async function getLogsAdaptive(rpcUrl, contract, from, to, out, { maxLogs = DEFAULT_MAX_LOGS, rpcFn = rpc } = {}) {
   try {
-    out.push(...await rpc(rpcUrl, "eth_getLogs", [{ address: contract, fromBlock: hex(from), toBlock: hex(to) }]));
+    const logs = await rpcFn(rpcUrl, "eth_getLogs", [{ address: contract, fromBlock: hex(from), toBlock: hex(to) }]);
+    if (out.length + logs.length > maxLogs) {
+      throw new Error(`eth_getLogs exceeded maxLogs limit (${maxLogs})`);
+    }
+    out.push(...logs);
   } catch (e) {
-    if (to <= from) throw e;
+    if (to <= from || !isRangeLimitError(e)) throw e;
     const mid = Math.floor((from + to) / 2);
-    await getLogsAdaptive(rpcUrl, contract, from, mid, out);
-    await getLogsAdaptive(rpcUrl, contract, mid + 1, to, out);
+    await getLogsAdaptive(rpcUrl, contract, from, mid, out, { maxLogs, rpcFn });
+    await getLogsAdaptive(rpcUrl, contract, mid + 1, to, out, { maxLogs, rpcFn });
   }
 }
 
@@ -498,18 +530,27 @@ async function main() {
   for (let from = opts.fromBlock; from <= toBlock; from += 10000) {
     await getLogsAdaptive(opts.rpcUrl, opts.contract, from, Math.min(from + 9999, toBlock), raw);
   }
-  raw.sort((a, b) => num(a.blockNumber) - num(b.blockNumber) || num(a.logIndex) - num(b.logIndex));
+  const keyed = raw.map(l => ({ l, bn: num(l.blockNumber), li: num(l.logIndex) }));
+  keyed.sort((a, b) => a.bn - b.bn || a.li - b.li);
 
-  const blockTime = {};
-  for (const l of raw) {
-    const bn = num(l.blockNumber);
-    if (!(bn in blockTime)) {
-      const blk = await rpc(opts.rpcUrl, "eth_getBlockByNumber", [l.blockNumber, false]);
-      if (!blk || !blk.timestamp) throw new Error(`block ${bn} not found`);
-      blockTime[bn] = num(blk.timestamp);
+  const blockTime = { [toBlock]: num(latestBlock.timestamp) };
+  const missingBlocks = [];
+  const seenMissing = new Set();
+  for (const { l, bn } of keyed) {
+    if (bn in blockTime) continue;
+    if (l.blockTimestamp != null) {
+      blockTime[bn] = num(l.blockTimestamp);
+    } else if (!seenMissing.has(bn)) {
+      seenMissing.add(bn);
+      missingBlocks.push(bn);
     }
   }
-  const events = raw.map(l => decodeLog(l, blockTime[num(l.blockNumber)], null));
+  await mapWithConcurrency(missingBlocks, DEFAULT_BLOCK_CONCURRENCY, async (bn) => {
+    const blk = await rpc(opts.rpcUrl, "eth_getBlockByNumber", [hex(bn), false]);
+    if (!blk || !blk.timestamp) throw new Error(`block ${bn} not found`);
+    blockTime[bn] = num(blk.timestamp);
+  });
+  const events = keyed.map(({ l, bn }) => decodeLog(l, blockTime[bn], null));
   const result = buildStatsReport({
     rpcUrl: opts.rpcUrl,
     chainId,

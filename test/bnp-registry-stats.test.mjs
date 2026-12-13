@@ -1,6 +1,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { TOPIC, SEL, decodeLog, replayRegistryEvents, parseArgs, buildStatsReport, sanitizeRpcUrl } from "../scripts/bnp-registry-stats.mjs";
+import http from "node:http";
+import { execFile } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+import { TOPIC, SEL, decodeLog, replayRegistryEvents, parseArgs, buildStatsReport, sanitizeRpcUrl, isRangeLimitError, mapWithConcurrency, getLogsAdaptive } from "../scripts/bnp-registry-stats.mjs";
+
+const execFileAsync = promisify(execFile);
+const SCRIPT_PATH = fileURLToPath(new URL("../scripts/bnp-registry-stats.mjs", import.meta.url));
 
 const w = hex => hex.replace(/^0x/, "").toLowerCase().padStart(64, "0");
 const b32 = n => "0x" + BigInt(n).toString(16).padStart(64, "0");
@@ -365,4 +372,151 @@ test("decodeLog rejects non-object logs, dirty address padding, and non-hex data
     }, 100),
     /invalid or short log data/
   );
+});
+
+test("isRangeLimitError and getLogsAdaptive avoid query amplification and enforce maxLogs", async () => {
+  const contract = "0x9999999999999999999999999999999999999999";
+  assert.equal(isRangeLimitError({ rpcError: { code: -32005, message: "limit" } }), true);
+  assert.equal(isRangeLimitError({ rpcError: { code: -32000, message: "exceed maximum block range" } }), true);
+  assert.equal(isRangeLimitError({ httpStatus: 413 }), true);
+  assert.equal(isRangeLimitError({ rpcError: { code: -32601, message: "Method not found" } }), false);
+  assert.equal(isRangeLimitError({ rpcError: { code: -32602, message: "invalid address" } }), false);
+
+  let nonRangeCalls = 0;
+  await assert.rejects(
+    getLogsAdaptive("http://127.0.0.1:1", contract, 0, 9999, [], {
+      rpcFn: async () => {
+        nonRangeCalls++;
+        throw Object.assign(new Error("Method not found"), { rpcError: { code: -32601, message: "Method not found" } });
+      }
+    }),
+    /Method not found/
+  );
+  assert.equal(nonRangeCalls, 1);
+
+  let rangeCalls = 0;
+  const out = [];
+  await assert.rejects(
+    getLogsAdaptive("http://127.0.0.1:1", contract, 0, 10, out, {
+      maxLogs: 2,
+      rpcFn: async (_url, _method, [filter]) => {
+        rangeCalls++;
+        const from = Number(BigInt(filter.fromBlock));
+        const to = Number(BigInt(filter.toBlock));
+        if (to - from > 5) {
+          throw Object.assign(new Error("block range too wide"), { rpcError: { code: -32005, message: "block range too wide" } });
+        }
+        return [{ id: 1 }, { id: 2 }, { id: 3 }];
+      }
+    }),
+    /exceeded maxLogs limit \(2\)/
+  );
+  assert.equal(rangeCalls, 2);
+});
+
+test("mapWithConcurrency bounds in-flight workers and preserves order", async () => {
+  let inFlight = 0;
+  let maxInFlight = 0;
+  const results = await mapWithConcurrency([10, 20, 30, 40, 50], 2, async (x) => {
+    inFlight++;
+    maxInFlight = Math.max(maxInFlight, inFlight);
+    await new Promise(r => setTimeout(r, 5));
+    inFlight--;
+    return x * 2;
+  });
+  assert.deepEqual(results, [20, 40, 60, 80, 100]);
+  assert.ok(maxInFlight <= 2 && maxInFlight >= 1);
+});
+
+test("E2E CLI caches block timestamps, reuses toBlock & log.blockTimestamp, and fails fast on non-range errors", async () => {
+  const contract = "0x9999999999999999999999999999999999999999";
+  const owner = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+  const id1 = b32(21);
+  const id2 = b32(22);
+  const logs = [
+    {
+      transactionHash: "0x21", blockNumber: "0xa", logIndex: "0x0",
+      topics: [TOPIC.EnrollmentOffered, id1, addrTopic(HUMAN_CTRL)],
+      data: dataWords(1, 5000, 1)
+    },
+    {
+      transactionHash: "0x22", blockNumber: "0xa", logIndex: "0x1",
+      topics: [TOPIC.Registered, id1, addrTopic(HUMAN_CTRL)],
+      data: dataWords(1, 5000, 1)
+    },
+    {
+      transactionHash: "0x23", blockNumber: "0xc", logIndex: "0x0",
+      blockTimestamp: "0x4b0",
+      topics: [TOPIC.EnrollmentOffered, id2, addrTopic(ENT_CTRL)],
+      data: dataWords(2, 6000, 1)
+    },
+    {
+      transactionHash: "0x24", blockNumber: "0x19", logIndex: "0x0",
+      topics: [TOPIC.Registered, id2, addrTopic(ENT_CTRL)],
+      data: dataWords(2, 6000, 1)
+    }
+  ];
+
+  const blockFetchCounts = new Map();
+  let getLogsCalls = 0;
+  let failGetLogsNonRange = false;
+
+  const server = http.createServer((req, res) => {
+    let body = "";
+    req.on("data", c => { body += c; });
+    req.on("end", () => {
+      const { id, method, params } = JSON.parse(body);
+      const reply = (result, error) => {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify(error ? { jsonrpc: "2.0", id, error } : { jsonrpc: "2.0", id, result }));
+      };
+      if (method === "eth_chainId") return reply("0x38");
+      if (method === "eth_blockNumber") return reply("0x19");
+      if (method === "eth_getBlockByNumber") {
+        const bn = Number(BigInt(params[0]));
+        blockFetchCounts.set(bn, (blockFetchCounts.get(bn) ?? 0) + 1);
+        return reply({ timestamp: "0x" + (bn === 25 ? 2000 : 1000).toString(16) });
+      }
+      if (method === "eth_call") {
+        const sel = params[0]?.data;
+        if (sel === SEL.owner) return reply(addrTopic(owner));
+        if (sel === SEL.issuer) return reply(addrTopic(ISSUER_1));
+        if (sel === SEL.issuerEpoch) return reply(dataWords(1));
+      }
+      if (method === "eth_getLogs") {
+        getLogsCalls++;
+        if (failGetLogsNonRange) {
+          return reply(null, { code: -32601, message: "eth_getLogs disabled" });
+        }
+        return reply(logs);
+      }
+      return reply(null, { code: -32601, message: `Unsupported: ${method}` });
+    });
+  });
+
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  const rpcUrl = `http://127.0.0.1:${port}`;
+  try {
+    const res = await execFileAsync(process.execPath, [
+      SCRIPT_PATH, "--contract", contract, "--rpc", rpcUrl, "--from-block", "0", "--to-block", "25"
+    ], { encoding: "utf8" });
+    const report = JSON.parse(res.stdout);
+    assert.equal(report.counts.activeRecords, 2);
+    assert.equal(blockFetchCounts.get(25), 1);
+    assert.equal(blockFetchCounts.get(10), 1);
+    assert.equal(blockFetchCounts.get(12), undefined);
+
+    getLogsCalls = 0;
+    failGetLogsNonRange = true;
+    await assert.rejects(
+      execFileAsync(process.execPath, [
+        SCRIPT_PATH, "--contract", contract, "--rpc", rpcUrl, "--from-block", "0", "--to-block", "25"
+      ], { encoding: "utf8" }),
+      err => err.code === 1 && /eth_getLogs disabled/.test(err.stderr)
+    );
+    assert.equal(getLogsCalls, 1, "non-range error should not bisect into multiple eth_getLogs calls");
+  } finally {
+    server.close();
+  }
 });

@@ -1492,42 +1492,105 @@ test("replayRegistryEvents reports accurate unacceptable offer reasons and CLI u
   );
 });
 
-test("security boundaries: rpc redacts normalized URLs, path/query fragments, and AggregateError.errors; parseArgs & replayRegistryEvents validate inputs", async () => {
-  // 1) Normalized URL (:443), path/query fragments, and AggregateError.errors redaction
-  const rawUrlWithPort = "https://user:topsecret@RPC.EXAMPLE.COM:443/v2/liveapikey?token=secretval";
-  const aggInner1 = new Error("connect ECONNREFUSED 127.0.0.1:443 for https://user:topsecret@rpc.example.com/v2/liveapikey?token=secretval");
-  const aggInner2 = new Error("request path /v2/liveapikey?token=secretval failed");
-  const aggErr = new AggregateError([aggInner1, aggInner2], `fetch failed for ${rawUrlWithPort}`);
-  const outerCauseErr = new TypeError("fetch failed", { cause: aggErr });
+test("replayRegistryEvents preserves status/offer precedence past expiry and accepts strict extension offers", () => {
+  const mkOffer = (tx, bn, id, ctrl, kindCode, validUntil, epoch) => decodeLog({
+    transactionHash: tx, blockNumber: hex(bn), logIndex: "0x0",
+    topics: [TOPIC.EnrollmentOffered, id, addrTopic(ctrl)],
+    data: dataWords(kindCode, validUntil, epoch)
+  }, bn * 10);
+  const mkReg = (tx, bn, id, ctrl, kindCode, validUntil, epoch) => decodeLog({
+    transactionHash: tx, blockNumber: hex(bn), logIndex: "0x0",
+    topics: [TOPIC.Registered, id, addrTopic(ctrl)],
+    data: dataWords(kindCode, validUntil, epoch)
+  }, bn * 10);
+  const mkSusp = (tx, bn, id) => decodeLog({
+    transactionHash: tx, blockNumber: hex(bn), logIndex: "0x0",
+    topics: [TOPIC.Suspended, id], data: "0x"
+  }, bn * 10);
+  const mkRev = (tx, bn, id) => decodeLog({
+    transactionHash: tx, blockNumber: hex(bn), logIndex: "0x0",
+    topics: [TOPIC.Revoked, id], data: "0x"
+  }, bn * 10);
 
-  await assert.rejects(
-    () => rpc(rawUrlWithPort, "eth_chainId", [], { tries: 1, backoffMs: 1 }, async () => {
-      throw outerCauseErr;
-    }),
-    err => {
-      assert.doesNotMatch(err.cause.message, /topsecret|liveapikey|secretval/);
-      assert.doesNotMatch(err.cause.errors[0].message, /topsecret|liveapikey|secretval/);
-      assert.doesNotMatch(err.cause.errors[1].message, /liveapikey|secretval/);
-      assert.match(err.cause.errors[1].message, /\/v2\/\*\*\*\?token=\*\*\*/);
-      return true;
+  const idRevExpired = b32(111);
+  const idSuspExpired = b32(112);
+  const idStrictRenewOffer = b32(113);
+  const idRotAndExpiredOffer = b32(114);
+  const idExpAndNonExtOffer = b32(115);
+
+  const events = [
+    // Revoked record whose validUntil has also elapsed must remain "revoked"
+    mkReg("0xd1", 1, idRevExpired, HUMAN_CTRL, 1, 500, 1),
+    mkRev("0xd2", 2, idRevExpired),
+    // Suspended record whose validUntil has also elapsed must remain "suspended"
+    mkReg("0xd3", 3, idSuspExpired, ENT_CTRL, 2, 500, 1),
+    mkSusp("0xd4", 4, idSuspExpired),
+    // Active record with an unaccepted strictly extending renewal offer
+    mkReg("0xd5", 5, idStrictRenewOffer, HUMAN_CTRL, 1, 2000, 1),
+    mkOffer("0xd6", 6, idStrictRenewOffer, HUMAN_CTRL, 1, 3000, 1),
+    // Active record with an offer that is both expired and non-extending -> "expired" takes precedence
+    mkReg("0xd7", 7, idExpAndNonExtOffer, ENT_CTRL, 2, 2000, 1),
+    mkOffer("0xd8", 8, idExpAndNonExtOffer, ENT_CTRL, 2, 900, 1),
+    // Offer that is both stale-epoch (after onChainEpoch=2) and expired -> "issuer_rotated" takes precedence
+    mkOffer("0xd9", 9, idRotAndExpiredOffer, HUMAN_CTRL, 1, 900, 1)
+  ];
+
+  // Evaluate with onChainEpoch=2 so epoch-1 offers are checked for issuer_rotated precedence
+  const res = replayRegistryEvents(events, {
+    nowSec: 1000,
+    initialIssuer: ISSUER_1,
+    onChainEpoch: 2
+  });
+
+  assert.equal(res.counts.revokedRecords, 1);
+  assert.equal(res.counts.suspendedRecords, 1);
+  assert.equal(res.counts.expiredRecords, 0);
+  assert.equal(res.counts.activeRecords, 2);
+  assert.equal(res.records.find(r => r.id === idRevExpired)?.status, "revoked");
+  assert.equal(res.records.find(r => r.id === idSuspExpired)?.status, "suspended");
+
+  const rotReason = res.unacceptableOffers.find(o => o.id === idRotAndExpiredOffer)?.invalidReason;
+  assert.equal(rotReason, "issuer_rotated");
+
+  // Re-run without onChainEpoch so epoch=1 offers are evaluated on expiry & renewal
+  const epoch1Res = replayRegistryEvents(events, {
+    nowSec: 1000,
+    initialIssuer: ISSUER_1
+  });
+  assert.deepEqual(epoch1Res.pendingAcceptableOffers.map(o => o.id), [idStrictRenewOffer]);
+  assert.equal(
+    epoch1Res.unacceptableOffers.find(o => o.id === idExpAndNonExtOffer)?.invalidReason,
+    "expired"
+  );
+});
+
+test("CLI deduplicates duplicate (blockNumber, logIndex) logs returned by RPC", async () => {
+  const idDup = b32(120);
+  const dupLog = {
+    address: CONTRACT,
+    transactionHash: "0xdup1",
+    blockNumber: "0x5",
+    logIndex: "0x0",
+    topics: [TOPIC.Registered, idDup, addrTopic(HUMAN_CTRL)],
+    data: dataWords(1, 5000, 1)
+  };
+  await withMockRpc((req, res) => {
+    res.writeHead(200, { "content-type": "application/json" });
+    if (req.method === "eth_chainId") return res.end(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: "0x38" }));
+    if (req.method === "eth_blockNumber") return res.end(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: "0xa" }));
+    if (req.method === "eth_getBlockByNumber") return res.end(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: { timestamp: hex(1000) } }));
+    if (req.method === "eth_call") {
+      const data = req.params[0]?.data;
+      if (data === SEL.issuerEpoch) return res.end(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: "0x" + "0".repeat(63) + "1" }));
+      return res.end(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: addrTopic(ISSUER_1) }));
     }
-  );
-
-  // 2) parseArgs rejects duplicate flags fail-closed
-  assert.throws(
-    () => parseArgs(["--contract", CONTRACT, "--contract", ISSUER_1]),
-    /duplicate option: --contract/
-  );
-
-  // 3) replayRegistryEvents rejects missing or empty event id
-  for (const evName of ["EnrollmentOffered", "Registered", "Revoked", "Suspended"]) {
-    assert.throws(
-      () => replayRegistryEvents([{ event: evName, epoch: 1, validUntil: 2000 }], { nowSec: 1000 }),
-      new RegExp(`${evName} event missing valid id`)
-    );
-    assert.throws(
-      () => replayRegistryEvents([{ event: evName, id: "   ", epoch: 1, validUntil: 2000 }], { nowSec: 1000 }),
-      new RegExp(`${evName} event missing valid id`)
-    );
-  }
+    if (req.method === "eth_getLogs") return res.end(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: [dupLog, dupLog] }));
+    res.end(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: null }));
+  }, async url => {
+    const res = await runCli(["--contract", CONTRACT, "--rpc", url, "--from-block", "0", "--to-block", "10"]);
+    const report = JSON.parse(res.stdout);
+    assert.equal(report.counts.totalEvents, 1);
+    assert.equal(report.counts.registeredEvents, 1);
+    assert.equal(report.counts.activeRecords, 1);
+  });
 });

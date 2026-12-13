@@ -123,12 +123,20 @@ contract BusinessNetworkRegistryTest is Test {
         enroll(h, human, BusinessNetworkRegistry.Kind.Human);
         r.setIssuer(address(14));
         issuer = address(14);
-        uint64 shorter = uint64(block.timestamp + 1 days);
+        uint64 extended = uint64(block.timestamp + 30 days);
         uint64 epoch = r.issuerEpoch();
-        offer(h, human, BusinessNetworkRegistry.Kind.Human, shorter);
-        vm.prank(human);
+        offer(h, human, BusinessNetworkRegistry.Kind.Human, extended);
+        uint64 shorter = uint64(block.timestamp + 1 days);
+        vm.prank(issuer);
         vm.expectRevert(BusinessNetworkRegistry.AlreadyRegistered.selector);
-        r.acceptEnrollment(h, BusinessNetworkRegistry.Kind.Human, shorter, epoch);
+        r.offerEnrollment(h, human, BusinessNetworkRegistry.Kind.Human, shorter);
+        uint64 same = uint64(block.timestamp + 7 days);
+        vm.prank(issuer);
+        vm.expectRevert(BusinessNetworkRegistry.AlreadyRegistered.selector);
+        r.offerEnrollment(h, human, BusinessNetworkRegistry.Kind.Human, same);
+        // Existing valid extension offer remains intact and acceptable.
+        vm.prank(human);
+        r.acceptEnrollment(h, BusinessNetworkRegistry.Kind.Human, extended, epoch);
         assertTrue(r.isActive(h));
     }
 

@@ -1806,3 +1806,44 @@ test("buildStatsReport validates and copies only v1 snapshot fields", () => {
   input.issuerEpoch = 3;
   assert.deepEqual(JSON.parse(JSON.stringify(report)).onChainSnapshot, valid);
 });
+
+test("buildStatsReport, replayRegistryEvents, and CLI parsers enforce API input contracts", () => {
+  const baseParams = {
+    rpcUrl: "https://rpc.example",
+    chainId: 56,
+    contract: CONTRACT,
+    fromBlock: 0,
+    toBlock: 10,
+    onChainSnapshot: { owner: OWNER, issuer: ISSUER_1, issuerEpoch: 1 },
+    events: [],
+    nowSec: 300
+  };
+
+  assert.throws(() => buildStatsReport(null), /params must be an object/);
+  assert.throws(() => buildStatsReport([]), /params must be an object/);
+  assert.throws(() => buildStatsReport({ ...baseParams, chainId: "56" }), /chainId must be a non-negative safe integer/);
+  assert.throws(() => buildStatsReport({ ...baseParams, chainId: -1 }), /chainId must be a non-negative safe integer/);
+  assert.throws(() => buildStatsReport({ ...baseParams, contract: "0x123" }), /contract must be a 0x40-hex address/);
+  assert.throws(() => buildStatsReport({ ...baseParams, fromBlock: -1 }), /fromBlock must be a non-negative safe integer/);
+  assert.throws(() => buildStatsReport({ ...baseParams, fromBlock: 11, toBlock: 10 }), /toBlock must be a safe integer >= fromBlock/);
+  assert.throws(() => buildStatsReport({ ...baseParams, initialIssuer: "bad" }), /initialIssuer must be a 0x40-hex address or null/);
+  assert.throws(() => buildStatsReport({ ...baseParams, generatedAt: "   " }), /generatedAt must be a non-empty string/);
+
+  assert.throws(
+    () => replayRegistryEvents([{ event: "IssuerChanged", issuer: ISSUER_2, epoch: 0 }], { nowSec: 100 }),
+    /IssuerChanged event epoch must be a safe integer >= 1/
+  );
+  assert.throws(
+    () => replayRegistryEvents([{ event: "EnrollmentOffered", id: b32(1), epoch: 1 }], { nowSec: 100 }),
+    /EnrollmentOffered event validUntil must be a safe integer >= 0/
+  );
+  assert.throws(
+    () => replayRegistryEvents([{ event: "Registered", id: b32(1), validUntil: 200, epoch: 0 }], { nowSec: 100 }),
+    /Registered event epoch must be a safe integer >= 1/
+  );
+
+  assert.throws(() => parseCliArgs(null, {}), /argv must be an array/);
+  assert.throws(() => parseArgs(null, {}), /argv must be an array/);
+  assert.equal(parseCliArgs(["--contract", CONTRACT], null).contract, CONTRACT);
+  assert.equal(parseArgs(["--contract", CONTRACT], null).contract, CONTRACT);
+});

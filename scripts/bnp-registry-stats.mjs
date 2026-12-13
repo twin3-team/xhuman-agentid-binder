@@ -783,33 +783,46 @@ export function buildStatsReport({
   contract,
   fromBlock,
   toBlock,
-  onChainSnapshot,
+  onChainSnapshot: snapshot,
   events,
   nowSec,
   initialIssuer = null,
   generatedAt = new Date().toISOString()
 }) {
+  if (!snapshot || typeof snapshot !== "object" || Array.isArray(snapshot)) {
+    throw new Error("onChainSnapshot must be an object");
+  }
+  const { owner, issuer, issuerEpoch } = snapshot;
+  if (typeof owner !== "string" || !isAddress(owner)) {
+    throw new Error("onChainSnapshot.owner must be a 0x40-hex address");
+  }
+  if (typeof issuer !== "string" || !isAddress(issuer)) {
+    throw new Error("onChainSnapshot.issuer must be a 0x40-hex address");
+  }
+  if (!Number.isSafeInteger(issuerEpoch) || issuerEpoch < 1) {
+    throw new Error("onChainSnapshot.issuerEpoch must be a positive safe integer");
+  }
   // If no explicit initialIssuer was given and on-chain issuerEpoch is still 1 (never rotated),
   // onChainSnapshot.issuer is the initial issuer.
   const effectiveInitialIssuer =
-    initialIssuer ?? (onChainSnapshot.issuerEpoch === 1 ? onChainSnapshot.issuer : null);
+    initialIssuer ?? (issuerEpoch === 1 ? issuer : null);
   const summary = replayRegistryEvents(events, { nowSec, initialIssuer: effectiveInitialIssuer });
 
-  const snapshotOwner = onChainSnapshot.owner ? onChainSnapshot.owner.toLowerCase() : null;
-  if (summary.state.owner !== null && snapshotOwner !== null && summary.state.owner !== snapshotOwner) {
+  const snapshotOwner = owner.toLowerCase();
+  if (summary.state.owner !== null && summary.state.owner !== snapshotOwner) {
     summary.diagnostics.warnings.push(
       `Replayed owner (${summary.state.owner}) differs from on-chain owner (${snapshotOwner}); check --from-block.`
     );
   }
-  const snapshotIssuer = onChainSnapshot.issuer ? onChainSnapshot.issuer.toLowerCase() : null;
-  if (summary.state.issuer !== null && snapshotIssuer !== null && summary.state.issuer !== snapshotIssuer) {
+  const snapshotIssuer = issuer.toLowerCase();
+  if (summary.state.issuer !== null && summary.state.issuer !== snapshotIssuer) {
     summary.diagnostics.warnings.push(
       `Replayed issuer (${summary.state.issuer}) differs from on-chain issuer (${snapshotIssuer}); check --from-block.`
     );
   }
-  if (summary.state.issuerEpoch !== onChainSnapshot.issuerEpoch) {
+  if (summary.state.issuerEpoch !== issuerEpoch) {
     summary.diagnostics.warnings.push(
-      `Replayed issuerEpoch (${summary.state.issuerEpoch}) differs from on-chain issuerEpoch (${onChainSnapshot.issuerEpoch}); check --from-block.`
+      `Replayed issuerEpoch (${summary.state.issuerEpoch}) differs from on-chain issuerEpoch (${issuerEpoch}); check --from-block.`
     );
   }
 
@@ -820,7 +833,7 @@ export function buildStatsReport({
     chainId,
     contract: contract.toLowerCase(),
     scannedBlocks: { from: fromBlock, to: toBlock },
-    onChainSnapshot,
+    onChainSnapshot: { owner, issuer, issuerEpoch },
     ...summary
   };
 }

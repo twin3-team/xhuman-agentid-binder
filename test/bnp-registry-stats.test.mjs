@@ -1783,3 +1783,26 @@ test("CLI replays registration and suspension across the 10,000-block scan bound
     assert.equal(report.counts.activeRecords, 0);
   });
 });
+
+test("buildStatsReport validates and copies only v1 snapshot fields", () => {
+  const build = onChainSnapshot => buildStatsReport({
+    rpcUrl: "https://rpc.example", chainId: 56, contract: CONTRACT,
+    fromBlock: 0, toBlock: 10, events: [], nowSec: 300, onChainSnapshot
+  });
+  const valid = { owner: OWNER, issuer: ISSUER_2, issuerEpoch: 2 };
+  assert.throws(() => build([]), /onChainSnapshot must be an object/);
+  for (const field of ["owner", "issuer"]) {
+    for (const value of [undefined, null, "0x1234", [valid[field]]]) {
+      assert.throws(() => build({ ...valid, [field]: value }),
+        { message: `onChainSnapshot.${field} must be a 0x40-hex address` });
+    }
+  }
+  for (const issuerEpoch of [undefined, "2", 0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
+    assert.throws(() => build({ ...valid, issuerEpoch }), /onChainSnapshot\.issuerEpoch must be a positive safe integer/);
+  }
+
+  const input = { ...valid, metadata: 1n };
+  const report = build(input);
+  input.issuerEpoch = 3;
+  assert.deepEqual(JSON.parse(JSON.stringify(report)).onChainSnapshot, valid);
+});

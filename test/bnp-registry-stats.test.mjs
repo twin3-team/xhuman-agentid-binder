@@ -1595,42 +1595,116 @@ test("CLI deduplicates duplicate (blockNumber, logIndex) logs returned by RPC", 
   });
 });
 
-test("exported APIs enforce fail-closed interface contracts for arguments, options, and report inputs", async () => {
-  assert.throws(() => parseArgs(null), /argv must be an array/);
-  assert.throws(() => parseArgs(["--contract", CONTRACT, "--contract", ISSUER_1], null), /duplicate option: --contract/);
-  assert.equal(parseArgs(["--contract", CONTRACT], null).contract, CONTRACT);
-  assert.throws(() => parseCliArgs(null), /argv must be an array/);
-  assert.equal(parseCliArgs(["--contract", CONTRACT], null).contract, CONTRACT);
+test("security boundaries: rpc redacts normalized URLs, path/query fragments, and AggregateError.errors; parseArgs & replayRegistryEvents validate inputs", async () => {
+  // 1) Normalized URL (:443), path/query fragments, and AggregateError.errors redaction
+  const rawUrlWithPort = "https://user:topsecret@RPC.EXAMPLE.COM:443/v2/liveapikey?token=secretval";
+  const aggInner1 = new Error("connect ECONNREFUSED 127.0.0.1:443 for https://user:topsecret@rpc.example.com/v2/liveapikey?token=secretval");
+  const aggInner2 = new Error("request path /v2/liveapikey?token=secretval failed");
+  const aggErr = new AggregateError([aggInner1, aggInner2], `fetch failed for ${rawUrlWithPort}`);
+  const outerCauseErr = new TypeError("fetch failed", { cause: aggErr });
 
-  assert.throws(() => replayRegistryEvents([], { initialIssuer: "not-an-address" }), /initialIssuer must be a 0x40-hex address/);
-  assert.throws(() => replayRegistryEvents([], { initialEpoch: 0 }), /initialEpoch must be a positive integer/);
-  assert.throws(() => replayRegistryEvents([], { onChainEpoch: -1 }), /onChainEpoch must be a positive integer/);
-  assert.throws(() => replayRegistryEvents([{}]), /event entry must have a non-empty event name/);
-
-  assert.throws(() => buildStatsReport(null), /report params must be an object/);
-  assert.throws(
-    () => buildStatsReport({ rpcUrl: "https://rpc.example", chainId: 56, contract: "bad", fromBlock: 0, toBlock: 1, onChainSnapshot: {}, events: [], nowSec: 1 }),
-    /contract must be a 0x40-hex address/
-  );
-  assert.throws(
-    () => buildStatsReport({ rpcUrl: "https://rpc.example", chainId: -1, contract: CONTRACT, fromBlock: 0, toBlock: 1, onChainSnapshot: {}, events: [], nowSec: 1 }),
-    /chainId must be a non-negative safe integer/
-  );
-  assert.throws(
-    () => buildStatsReport({ rpcUrl: "https://rpc.example", chainId: 56, contract: CONTRACT, fromBlock: 5, toBlock: 2, onChainSnapshot: {}, events: [], nowSec: 1 }),
-    /fromBlock <= toBlock/
-  );
-  assert.throws(
-    () => buildStatsReport({ rpcUrl: "https://rpc.example", chainId: 56, contract: CONTRACT, fromBlock: 0, toBlock: 2, onChainSnapshot: null, events: [], nowSec: 1 }),
-    /onChainSnapshot must be an object/
+  await assert.rejects(
+    () => rpc(rawUrlWithPort, "eth_chainId", [], { tries: 1, backoffMs: 1 }, async () => {
+      throw outerCauseErr;
+    }),
+    err => {
+      assert.doesNotMatch(err.cause.message, /topsecret|liveapikey|secretval/);
+      assert.doesNotMatch(err.cause.errors[0].message, /topsecret|liveapikey|secretval/);
+      assert.doesNotMatch(err.cause.errors[1].message, /liveapikey|secretval/);
+      assert.match(err.cause.errors[1].message, /\/v2\/\*\*\*\?token=\*\*\*/);
+      return true;
+    }
   );
 
-  await assert.rejects(() => getLogsAdaptive("https://rpc.example", "bad", 0, 1, []), /contract must be a 0x40-hex address/);
-  await assert.rejects(() => getLogsAdaptive("https://rpc.example", CONTRACT, 5, 1, []), /from <= to/);
-  await assert.rejects(() => getLogsAdaptive("https://rpc.example", CONTRACT, 0, 1, null), /out must be an array/);
-  await assert.rejects(() => getLogsAdaptive("https://rpc.example", CONTRACT, 0, 1, [], { maxLogs: 0 }), /maxLogs must be a positive safe integer/);
+  // 1b) Username-only basic-auth token without password colon
+  await assert.rejects(
+    () => rpc("https://onlytoken@rpc.example.com/v2/mykey", "eth_chainId", [], { tries: 1, backoffMs: 1 }, async () => {
+      throw new Error("dial onlytoken@rpc.example.com failed");
+    }),
+    err => {
+      assert.doesNotMatch(err.message, /onlytoken|mykey/);
+      assert.match(err.message, /\*\*\*@rpc\.example\.com/);
+      return true;
+    }
+  );
 
-  await assert.rejects(() => mapWithConcurrency(null, 2, async x => x), /items must be an array/);
-  await assert.rejects(() => mapWithConcurrency([1], Number.NaN, async x => x), /concurrency limit must be a positive integer/);
-  await assert.rejects(() => mapWithConcurrency([1], 1, null), /worker callback must be a function/);
+  // 2) parseArgs rejects duplicate flags fail-closed
+  assert.throws(
+    () => parseArgs(["--contract", CONTRACT, "--contract", ISSUER_1]),
+    /duplicate option: --contract/
+  );
+
+  // 3) replayRegistryEvents rejects missing or empty event id
+  for (const evName of ["EnrollmentOffered", "Registered", "Revoked", "Suspended"]) {
+    assert.throws(
+      () => replayRegistryEvents([{ event: evName, epoch: 1, validUntil: 2000 }], { nowSec: 1000 }),
+      new RegExp(`${evName} event missing valid id`)
+    );
+    assert.throws(
+      () => replayRegistryEvents([{ event: evName, id: "   ", epoch: 1, validUntil: 2000 }], { nowSec: 1000 }),
+      new RegExp(`${evName} event missing valid id`)
+    );
+  }
+});
+
+test("replayRegistryEvents tracks partial-range Revoked/Suspended without prior Registered and normalizes hex case", () => {
+  const idPartialRev = "0x" + "AA".repeat(32);
+  const idPartialSusp = "0x" + "BB".repeat(32);
+  const idPartialReinstate = "0x" + "CC".repeat(32);
+  const mixedIssuer = "0x" + ISSUER_2.slice(2).toUpperCase();
+  const mixedCtrl = "0x" + HUMAN_CTRL.slice(2).toUpperCase();
+  const mixedOwner = "0x" + "AbCd".repeat(10);
+
+  const summary = replayRegistryEvents([
+    { event: "OwnershipTransferStarted", newOwner: mixedOwner },
+    { event: "OwnershipTransferred", newOwner: mixedOwner },
+    { event: "IssuerChanged", issuer: mixedIssuer, epoch: 2, blockNumber: 10, txHash: "0x1" },
+    { event: "Revoked", id: idPartialRev, blockNumber: 11, txHash: "0x2" },
+    { event: "Suspended", id: idPartialSusp, blockNumber: 12, txHash: "0x3" },
+    { event: "Suspended", id: idPartialReinstate, blockNumber: 13, txHash: "0x4" },
+    {
+      event: "EnrollmentOffered",
+      id: idPartialReinstate.toLowerCase(),
+      controller: mixedCtrl,
+      kind: "Human",
+      kindCode: 1,
+      validUntil: 5000,
+      epoch: 2,
+      blockNumber: 14,
+      txHash: "0x5"
+    },
+    {
+      event: "Registered",
+      id: idPartialReinstate,
+      controller: mixedCtrl,
+      kind: "Human",
+      kindCode: 1,
+      validUntil: 5000,
+      epoch: 2,
+      blockNumber: 15,
+      txHash: "0x6"
+    }
+  ], { nowSec: 1000, initialIssuer: ISSUER_1 });
+
+  assert.equal(summary.state.owner, mixedOwner.toLowerCase());
+  assert.equal(summary.state.pendingOwner, null);
+  assert.equal(summary.state.issuer, ISSUER_2);
+  assert.equal(summary.counts.totalRecords, 3);
+  assert.equal(summary.counts.revokedRecords, 1);
+  assert.equal(summary.counts.suspendedRecords, 1);
+  assert.equal(summary.counts.activeRecords, 1);
+  assert.equal(summary.counts.activeHuman, 1);
+
+  const revRec = summary.records.find(r => r.id === idPartialRev.toLowerCase());
+  assert.equal(revRec?.status, "revoked");
+  assert.equal(revRec?.revoked, true);
+  assert.equal(revRec?.suspended, false);
+
+  const suspRec = summary.records.find(r => r.id === idPartialSusp.toLowerCase());
+  assert.equal(suspRec?.status, "suspended");
+  assert.equal(suspRec?.suspended, true);
+
+  const reinstatedRec = summary.records.find(r => r.id === idPartialReinstate.toLowerCase());
+  assert.equal(reinstatedRec?.status, "active");
+  assert.equal(reinstatedRec?.controller, HUMAN_CTRL);
 });

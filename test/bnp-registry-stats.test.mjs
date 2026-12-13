@@ -1041,3 +1041,92 @@ test("CLI rejects non-zero address padding before publishing a registry snapshot
     });
   }
 });
+
+test("parseCliArgs enforces fail-closed validation on unknown flags, positionals, duplicates, empty --out, and non-decimal ints", () => {
+  assert.throws(() => parseCliArgs(["--contract", ISSUER_1, "--inital-issuer", ISSUER_2], {}), /unknown option/);
+  assert.throws(() => parseCliArgs(["--contract", ISSUER_1, "extra-arg"], {}), /unexpected positional argument/);
+  assert.throws(() => parseCliArgs(["--contract", ISSUER_1, "--contract", ISSUER_2], {}), /duplicate option/);
+  assert.throws(() => parseCliArgs(["--contract", ISSUER_1, "--out", ""], {}), /non-empty file path/);
+  assert.throws(() => parseCliArgs(["--contract", ISSUER_1, "--from-block", "0x10"], {}), /non-negative integer/);
+  assert.throws(() => parseCliArgs(["--contract", ISSUER_1, "--now", "1e5"], {}), /non-negative integer/);
+  assert.throws(() => parseCliArgs(["--contract", ISSUER_1, "--from-block", "99999999999999999999"], {}), /safe integer/);
+});
+
+test("CLI enforces fail-closed validation on unknown flags, reorged logs, mismatched log address, and malformed hex ints", async () => {
+  await assert.rejects(
+    runCli(["--contract", CONTRACT, "--inital-issuer", ISSUER_1]),
+    err => err.code === 1 && /unknown option: --inital-issuer/.test(err.stderr)
+  );
+
+  // Skip removed=true logs so reorged events are not replayed.
+  await withMockRpc((req, res) => {
+    let result;
+    if (req.method === "eth_chainId") result = "0x38";
+    if (req.method === "eth_blockNumber") result = "0x5";
+    if (req.method === "eth_getBlockByNumber") result = { timestamp: "0x64" };
+    if (req.method === "eth_call") {
+      const selector = req.params[0].data;
+      result = selector === SEL.issuerEpoch ? dataWords(1) : addrTopic(ISSUER_1);
+    }
+    if (req.method === "eth_getLogs") {
+      result = [
+        {
+          address: CONTRACT,
+          removed: true,
+          transactionHash: "0x01",
+          blockNumber: "0x3",
+          logIndex: "0x0",
+          topics: [TOPIC.Registered, b32(1), addrTopic(HUMAN_CTRL)],
+          data: dataWords(1, 500, 1)
+        }
+      ];
+    }
+    res.end(JSON.stringify({ jsonrpc: "2.0", id: req.id, result }));
+  }, async url => {
+    const out = await runCli(["--contract", CONTRACT, "--rpc", url, "--now", "100"]);
+    const report = JSON.parse(out.stdout);
+    assert.equal(report.counts.totalEvents, 0);
+    assert.equal(report.counts.activeRecords, 0);
+  });
+
+  // Reject logs from a different contract address.
+  await withMockRpc((req, res) => {
+    let result;
+    if (req.method === "eth_chainId") result = "0x38";
+    if (req.method === "eth_blockNumber") result = "0x5";
+    if (req.method === "eth_getBlockByNumber") result = { timestamp: "0x64" };
+    if (req.method === "eth_call") {
+      const selector = req.params[0].data;
+      result = selector === SEL.issuerEpoch ? dataWords(1) : addrTopic(ISSUER_1);
+    }
+    if (req.method === "eth_getLogs") {
+      result = [
+        {
+          address: ISSUER_2,
+          transactionHash: "0x01",
+          blockNumber: "0x3",
+          logIndex: "0x0",
+          topics: [TOPIC.Registered, b32(1), addrTopic(HUMAN_CTRL)],
+          data: dataWords(1, 500, 1)
+        }
+      ];
+    }
+    res.end(JSON.stringify({ jsonrpc: "2.0", id: req.id, result }));
+  }, async url => {
+    await assert.rejects(
+      runCli(["--contract", CONTRACT, "--rpc", url]),
+      err => err.code === 1 && /unexpected address/.test(err.stderr)
+    );
+  });
+
+  // Reject malformed hex integer in eth_chainId.
+  await withMockRpc((req, res) => {
+    const result = req.method === "eth_chainId" ? "0x" : "0x5";
+    res.end(JSON.stringify({ jsonrpc: "2.0", id: req.id, result }));
+  }, async url => {
+    await assert.rejects(
+      runCli(["--contract", CONTRACT, "--rpc", url]),
+      err => err.code === 1 && /eth_chainId must be a 0x-hex integer/.test(err.stderr)
+    );
+  });
+});

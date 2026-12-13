@@ -37,6 +37,16 @@ const NAME_BY_TOPIC = Object.fromEntries(Object.entries(TOPIC).map(([k, v]) => [
 
 const hex = n => "0x" + BigInt(n).toString(16);
 const num = h => Number(BigInt(h));
+const requireHexInt = (h, label) => {
+  if (typeof h !== "string" || !/^0x[0-9a-fA-F]+$/.test(h)) {
+    throw new Error(`${label} must be a 0x-hex integer (got ${String(h)})`);
+  }
+  const n = Number(BigInt(h));
+  if (!Number.isSafeInteger(n)) {
+    throw new Error(`${label} exceeds safe integer range`);
+  }
+  return n;
+};
 const addr = w => "0x" + String(w).slice(-40).toLowerCase();
 const word = (dataHex, idx) => {
   const body = String(dataHex ?? "0x").replace(/^0x/, "");
@@ -104,11 +114,11 @@ function validateHttpUrl(rawUrl) {
 }
 
 function parseNonNegInt(raw, flagName) {
-  if (typeof raw === "boolean" || String(raw).trim() === "") {
+  if (typeof raw === "boolean" || !/^\d+$/.test(String(raw))) {
     throw new Error(`${flagName} must be a non-negative integer`);
   }
   const n = Number(raw);
-  if (!Number.isSafeInteger(n) || n < 0) {
+  if (!Number.isSafeInteger(n)) {
     throw new Error(`${flagName} must be a non-negative safe integer`);
   }
   return n;
@@ -130,14 +140,30 @@ export function parseCliArgs(argv = process.argv.slice(2), env = process.env) {
   if (argv.includes("--help") || argv.includes("-h")) {
     return { help: true };
   }
+  const seen = new Set();
+  for (let i = 0; i < argv.length; i++) {
+    const token = argv[i];
+    if (!token.startsWith("-")) {
+      throw new Error(`unexpected positional argument: ${token}`);
+    }
+    if (!VALUE_FLAGS.has(token)) {
+      throw new Error(`unknown option: ${token}`);
+    }
+    if (seen.has(token)) {
+      throw new Error(`duplicate option: ${token}`);
+    }
+    seen.add(token);
+    const val = argv[i + 1];
+    if (val === undefined || val.startsWith("--")) {
+      throw new Error(`${token} requires a value`);
+    }
+    i++;
+  }
+
   const getVal = (name, dflt) => {
     const i = argv.indexOf(name);
     if (i < 0) return dflt;
-    const val = argv[i + 1];
-    if (val === undefined || val.startsWith("--")) {
-      throw new Error(`${name} requires a value`);
-    }
-    return val;
+    return argv[i + 1];
   };
 
   const contract = getVal("--contract", "");
@@ -153,8 +179,8 @@ export function parseCliArgs(argv = process.argv.slice(2), env = process.env) {
   const rpcUrl = getVal("--rpc", env.RPC_URL || "https://bsc-rpc.publicnode.com");
   validateHttpUrl(rpcUrl);
 
-  const out = getVal("--out", "");
-  if (out !== "" && out.trim() === "") {
+  const out = getVal("--out", null);
+  if (out !== null && out.trim() === "") {
     throw new Error("--out must be a non-empty file path");
   }
 
@@ -171,7 +197,7 @@ export function parseCliArgs(argv = process.argv.slice(2), env = process.env) {
   const nowRaw = getVal("--now", null);
   const nowSec = nowRaw === null ? null : parseNonNegInt(nowRaw, "--now");
 
-  return { help: false, contract: contract.toLowerCase(), initialIssuer, rpcUrl, out, fromBlock, toBlock, nowSec };
+  return { help: false, contract: contract.toLowerCase(), initialIssuer, rpcUrl, out: out ?? "", fromBlock, toBlock, nowSec };
 }
 
 export function decodeLog(l, ts = 0, from = null) {
@@ -671,8 +697,8 @@ async function main() {
     return;
   }
 
-  const chainId = num(await rpc(opts.rpcUrl, "eth_chainId", []));
-  const latest = num(await rpc(opts.rpcUrl, "eth_blockNumber", []));
+  const chainId = requireHexInt(await rpc(opts.rpcUrl, "eth_chainId", []), "eth_chainId");
+  const latest = requireHexInt(await rpc(opts.rpcUrl, "eth_blockNumber", []), "eth_blockNumber");
   const toBlock = opts.toBlock === "latest" ? latest : Math.min(latest, opts.toBlock);
   if (opts.fromBlock > toBlock) {
     throw new Error(`--from-block (${opts.fromBlock}) exceeds target block (${toBlock})`);
@@ -681,7 +707,8 @@ async function main() {
     await rpc(opts.rpcUrl, "eth_getBlockByNumber", [hex(toBlock), false]),
     toBlock
   );
-  const nowSec = opts.nowSec ?? num(latestBlock.timestamp);
+  const latestBlockTs = requireHexInt(latestBlock.timestamp, `block[${toBlock}].timestamp`);
+  const nowSec = opts.nowSec ?? latestBlockTs;
 
   const call = (sel, blockTag = hex(toBlock)) => rpc(opts.rpcUrl, "eth_call", [{ to: opts.contract, data: sel }, blockTag]);
   const [onChainOwner, onChainIssuer, onChainEpoch] = await Promise.all([
@@ -694,15 +721,27 @@ async function main() {
   for (let from = opts.fromBlock; from <= toBlock; from += 10000) {
     await getLogsAdaptive(opts.rpcUrl, opts.contract, from, Math.min(from + 9999, toBlock), raw);
   }
-  const keyed = raw.map(l => ({ l, bn: num(l.blockNumber), li: num(l.logIndex) }));
+  const keyed = [];
+  for (const l of raw) {
+    if (!l || typeof l !== "object") throw new Error("eth_getLogs returned non-object log entry");
+    if (l.removed === true) continue;
+    if (l.address != null && String(l.address).toLowerCase() !== opts.contract) {
+      throw new Error(`eth_getLogs returned log for unexpected address ${String(l.address)}`);
+    }
+    keyed.push({
+      l,
+      bn: requireHexInt(l.blockNumber, "log.blockNumber"),
+      li: requireHexInt(l.logIndex, "log.logIndex")
+    });
+  }
   keyed.sort((a, b) => a.bn - b.bn || a.li - b.li);
 
-  const blockTime = { [toBlock]: num(latestBlock.timestamp) };
+  const blockTime = { [toBlock]: latestBlockTs };
   const missingBlocks = new Set();
   for (const { l, bn } of keyed) {
     if (bn in blockTime) continue;
     if (l.blockTimestamp != null) {
-      blockTime[bn] = num(l.blockTimestamp);
+      blockTime[bn] = requireHexInt(l.blockTimestamp, `log.blockTimestamp@${bn}`);
       // A later log can supply the timestamp for the entire block.
       missingBlocks.delete(bn);
     } else {
@@ -714,7 +753,7 @@ async function main() {
       await rpc(opts.rpcUrl, "eth_getBlockByNumber", [hex(bn), false]),
       bn
     );
-    blockTime[bn] = num(blk.timestamp);
+    blockTime[bn] = requireHexInt(blk.timestamp, `block[${bn}].timestamp`);
   });
   const events = keyed.map(({ l, bn }) => decodeLog(l, blockTime[bn], null));
   const result = buildStatsReport({

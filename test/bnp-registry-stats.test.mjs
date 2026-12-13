@@ -1594,3 +1594,55 @@ test("CLI deduplicates duplicate (blockNumber, logIndex) logs returned by RPC", 
     assert.equal(report.counts.activeRecords, 1);
   });
 });
+
+test("security boundaries: rpc redacts normalized URLs, path/query fragments, and AggregateError.errors; parseArgs & replayRegistryEvents validate inputs", async () => {
+  // 1) Normalized URL (:443), path/query fragments, and AggregateError.errors redaction
+  const rawUrlWithPort = "https://user:topsecret@RPC.EXAMPLE.COM:443/v2/liveapikey?token=secretval";
+  const aggInner1 = new Error("connect ECONNREFUSED 127.0.0.1:443 for https://user:topsecret@rpc.example.com/v2/liveapikey?token=secretval");
+  const aggInner2 = new Error("request path /v2/liveapikey?token=secretval failed");
+  const aggErr = new AggregateError([aggInner1, aggInner2], `fetch failed for ${rawUrlWithPort}`);
+  const outerCauseErr = new TypeError("fetch failed", { cause: aggErr });
+
+  await assert.rejects(
+    () => rpc(rawUrlWithPort, "eth_chainId", [], { tries: 1, backoffMs: 1 }, async () => {
+      throw outerCauseErr;
+    }),
+    err => {
+      assert.doesNotMatch(err.cause.message, /topsecret|liveapikey|secretval/);
+      assert.doesNotMatch(err.cause.errors[0].message, /topsecret|liveapikey|secretval/);
+      assert.doesNotMatch(err.cause.errors[1].message, /liveapikey|secretval/);
+      assert.match(err.cause.errors[1].message, /\/v2\/\*\*\*\?token=\*\*\*/);
+      return true;
+    }
+  );
+
+  // 1b) Username-only basic-auth token without password colon
+  await assert.rejects(
+    () => rpc("https://onlytoken@rpc.example.com/v2/mykey", "eth_chainId", [], { tries: 1, backoffMs: 1 }, async () => {
+      throw new Error("dial onlytoken@rpc.example.com failed");
+    }),
+    err => {
+      assert.doesNotMatch(err.message, /onlytoken|mykey/);
+      assert.match(err.message, /\*\*\*@rpc\.example\.com/);
+      return true;
+    }
+  );
+
+  // 2) parseArgs rejects duplicate flags fail-closed
+  assert.throws(
+    () => parseArgs(["--contract", CONTRACT, "--contract", ISSUER_1]),
+    /duplicate option: --contract/
+  );
+
+  // 3) replayRegistryEvents rejects missing or empty event id
+  for (const evName of ["EnrollmentOffered", "Registered", "Revoked", "Suspended"]) {
+    assert.throws(
+      () => replayRegistryEvents([{ event: evName, epoch: 1, validUntil: 2000 }], { nowSec: 1000 }),
+      new RegExp(`${evName} event missing valid id`)
+    );
+    assert.throws(
+      () => replayRegistryEvents([{ event: evName, id: "   ", epoch: 1, validUntil: 2000 }], { nowSec: 1000 }),
+      new RegExp(`${evName} event missing valid id`)
+    );
+  }
+});

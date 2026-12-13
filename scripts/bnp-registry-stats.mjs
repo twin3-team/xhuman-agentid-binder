@@ -673,8 +673,15 @@ export async function getLogsAdaptive(rpcUrl, contract, from, to, out, opts = {}
   } catch (e) {
     if (!isRangeLimitError(e) || to <= from) throw e;
     const mid = Math.floor((from + to) / 2);
-    await getLogsAdaptive(rpcUrl, contract, from, mid, out, opts);
-    await getLogsAdaptive(rpcUrl, contract, mid + 1, to, out, opts);
+    const startLength = out.length;
+    try {
+      await getLogsAdaptive(rpcUrl, contract, from, mid, out, opts);
+      await getLogsAdaptive(rpcUrl, contract, mid + 1, to, out, opts);
+    } catch (err) {
+      // A retry of this range must not duplicate logs from successful subranges.
+      out.length = startLength;
+      throw err;
+    }
   }
 }
 

@@ -1708,3 +1708,25 @@ test("replayRegistryEvents tracks partial-range Revoked/Suspended without prior 
   assert.equal(reinstatedRec?.status, "active");
   assert.equal(reinstatedRec?.controller, HUMAN_CTRL);
 });
+
+test("getLogsAdaptive rolls back nested partial results on failure and permits a clean retry", async () => {
+  const existing = { blockNumber: "0x0" };
+  const out = [existing];
+  const denied = Object.assign(new Error("forbidden"), { httpStatus: 403 });
+  let fail = true;
+  const rpcFn = async (_url, _method, [{ fromBlock, toBlock }]) => {
+    if (fromBlock !== toBlock) {
+      throw Object.assign(new Error("range too wide"), { httpStatus: 413 });
+    }
+    if (fail && fromBlock === "0x4") throw denied;
+    return [{ blockNumber: fromBlock }];
+  };
+  const scan = () => getLogsAdaptive("http://localhost", ISSUER_1, 1, 4, out, { rpcFn, maxLogs: 5 });
+
+  await assert.rejects(scan, err => err === denied);
+  assert.deepEqual(out, [existing]);
+
+  fail = false;
+  await scan();
+  assert.deepEqual(out.map(log => log.blockNumber), ["0x0", "0x1", "0x2", "0x3", "0x4"]);
+});

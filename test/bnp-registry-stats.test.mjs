@@ -1852,3 +1852,73 @@ test("replayRegistryEvents handles expired-record renewal, pendingOwner overwrit
   assert.equal(res.records.find(r => r.id === idSuspRevWithOffer)?.status, "revoked");
   assert.equal(res.records.find(r => r.id === idSuspRevWithOffer)?.suspended, false);
 });
+
+test("rpc & sanitizeRpcUrl handle malformed URLs, frozen errors, and non-object JSON-RPC responses", async () => {
+  assert.equal(
+    sanitizeRpcUrl("http://user:secret@[invalid/v2/key?apiKey=123#frag"),
+    "http://***@[invalid/v2/key"
+  );
+
+  await assert.rejects(
+    () => rpc("http://[invalid", "eth_chainId", [], { tries: 1 }),
+    /invalid RPC URL/
+  );
+
+  await assert.rejects(
+    () => rpc(
+      "https://rpc.example/v2/secretKey",
+      "eth_chainId",
+      [],
+      { tries: 1 },
+      async () => ({ ok: true, json: async () => null })
+    ),
+    /Invalid JSON-RPC response for eth_chainId/
+  );
+
+  const cause = Object.freeze(new Error("inner https://rpc.example/v2/secretKey?token=abc"));
+  const frozenErr = Object.assign(new Error("boom https://rpc.example/v2/secretKey?token=abc", { cause }), {
+    httpStatus: 403,
+    nonRetryable: true
+  });
+  Object.defineProperty(frozenErr, "message", { value: frozenErr.message, writable: false, configurable: false });
+  Object.freeze(frozenErr);
+
+  const caught = await rpc(
+    "https://rpc.example/v2/secretKey?token=abc",
+    "eth_chainId",
+    [],
+    { tries: 1 },
+    async () => { throw frozenErr; }
+  ).catch(e => e);
+
+  assert.equal(caught.httpStatus, 403);
+  assert.equal(caught.nonRetryable, true);
+  assert.ok(!caught.message.includes("secretKey"));
+  assert.ok(!caught.message.includes("token=abc"));
+  assert.ok(caught.cause === cause);
+});
+
+test("CLI rejects --from-block exceeding target block and unsafe hex integers", async () => {
+  await withMockRpc(({ method, id }, res) => {
+    const reply = result => res.end(JSON.stringify({ jsonrpc: "2.0", id, result }));
+    if (method === "eth_chainId") return reply("0x38");
+    if (method === "eth_blockNumber") return reply("0x10");
+    return reply(null);
+  }, async url => {
+    await assert.rejects(
+      runCli(["--contract", CONTRACT, "--rpc", url, "--from-block", "17"]),
+      err => err.code === 1 && /--from-block \(17\) exceeds target block \(16\)/.test(err.stderr)
+    );
+  });
+
+  await withMockRpc(({ method, id }, res) => {
+    const reply = result => res.end(JSON.stringify({ jsonrpc: "2.0", id, result }));
+    if (method === "eth_chainId") return reply("0x20000000000000"); // 2^53 (unsafe integer)
+    return reply(null);
+  }, async url => {
+    await assert.rejects(
+      runCli(["--contract", CONTRACT, "--rpc", url]),
+      err => err.code === 1 && /eth_chainId exceeds safe integer range/.test(err.stderr)
+    );
+  });
+});

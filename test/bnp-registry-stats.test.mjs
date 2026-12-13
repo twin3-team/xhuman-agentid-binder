@@ -205,6 +205,7 @@ test("parseArgs validates CLI flags, addresses, integers, and help", () => {
   assert.throws(() => parseArgs(["--contract", "0x123"]), /--contract/);
   assert.throws(() => parseArgs(["--contract", ISSUER_1, "--initial-issuer", "bad"]), /--initial-issuer/);
   assert.throws(() => parseArgs(["--contract", ISSUER_1, "--from-block", "abc"]), /--from-block/);
+  assert.throws(() => parseArgs(["--contract", ISSUER_1, "--from-block", "200", "--to-block", "100"]), /--from-block \(200\) must be <= --to-block \(100\)/);
   assert.throws(() => parseArgs(["--contract", ISSUER_1, "--to-block", "-1"]), /--to-block/);
   assert.throws(() => parseArgs(["--contract", ISSUER_1, "--now", "1.5"]), /--now/);
   assert.throws(() => parseArgs(["--contract", ISSUER_1, "--rpc"]), /requires a value/);
@@ -235,7 +236,7 @@ test("buildStatsReport emits bnp-registry-stats/v1 schema, resolves epoch-1 issu
     contract,
     fromBlock: 0,
     toBlock: 50,
-    onChainSnapshot: { owner: owner2, issuer: ISSUER_1, issuerEpoch: 1 },
+    onChainSnapshot: { owner: owner2, issuer: "0x" + ISSUER_1.slice(2).toUpperCase(), issuerEpoch: 1 },
     events: ownershipEvents,
     nowSec: 300,
     generatedAt: "2026-12-14T00:00:00.000Z"

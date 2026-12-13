@@ -1196,113 +1196,67 @@ test("replayRegistryEvents covers suspended-to-revoked, Registered epoch advance
   assert.equal(at1000.diagnostics.silentOfferInvalidationsByReason.expired, 1); // idOfferBoundary
 });
 
-test("parseCliArgs validates --max-blocks and --max-logs bounds and defaults", () => {
-  const defaults = parseCliArgs(["--contract", ISSUER_1], {});
-  assert.equal(defaults.maxBlocks, 1_000_000);
-  assert.equal(defaults.maxLogs, 100_000);
-
-  const custom = parseCliArgs(["--contract", ISSUER_1, "--max-blocks", "500", "--max-logs", "25"], {});
-  assert.equal(custom.maxBlocks, 500);
-  assert.equal(custom.maxLogs, 25);
-
-  assert.throws(() => parseCliArgs(["--contract", ISSUER_1, "--max-blocks", "0"], {}), /positive integer/);
-  assert.throws(() => parseCliArgs(["--contract", ISSUER_1, "--max-logs", "0"], {}), /positive integer/);
-  assert.throws(() => parseCliArgs(["--contract", ISSUER_1, "--max-blocks", "-5"], {}), /non-negative integer/);
-  assert.throws(() => parseCliArgs(["--contract", ISSUER_1, "--max-logs", "abc"], {}), /non-negative integer/);
-});
-
-test("E2E CLI skips eth_getBlockByNumber when --now is set and enforces --max-blocks and --max-logs", async () => {
-  const contract = "0x4444444444444444444444444444444444444444";
-  const owner = "0x1111111111111111111111111111111111111111";
-  const id1 = b32(91);
-  const logs = [
-    {
-      address: contract,
-      blockNumber: "0xa",
-      blockTimestamp: "0x3e8",
-      logIndex: "0x0",
-      transactionHash: "0x" + "11".repeat(32),
-      topics: [TOPIC.Registered, id1, addrTopic(HUMAN_CTRL)],
-      data: dataWords(1, 5000, 1)
-    },
-    {
-      address: contract,
-      blockNumber: "0xb",
-      blockTimestamp: "0x3f2",
-      logIndex: "0x0",
-      transactionHash: "0x" + "22".repeat(32),
-      topics: [TOPIC.Suspended, id1],
-      data: "0x"
+test("getLogsAdaptive bisects and recovers on HTTP 413/504, and stops on single-block 413", async () => {
+  // 1) HTTP 413 on wide range bisects and recovers logs without retrying the wide range
+  let calls413 = 0;
+  await withMockRpc((req, res) => {
+    calls413++;
+    const from = Number(BigInt(req.params[0].fromBlock));
+    const to = Number(BigInt(req.params[0].toBlock));
+    if (to - from > 5) {
+      res.writeHead(413, { "content-type": "text/plain" });
+      return res.end("payload too large");
     }
-  ];
-
-  const counts = { eth_getBlockByNumber: 0, eth_getLogs: 0, eth_call: 0 };
-  const server = http.createServer((req, res) => {
-    let body = "";
-    req.on("data", c => { body += c; });
-    req.on("end", () => {
-      const { id, method, params } = JSON.parse(body);
-      const reply = (result) => {
-        res.writeHead(200, { "content-type": "application/json" });
-        res.end(JSON.stringify({ jsonrpc: "2.0", id, result }));
-      };
-      if (method === "eth_chainId") return reply("0x38");
-      if (method === "eth_blockNumber") return reply("0x19"); // 25
-      if (method === "eth_getBlockByNumber") {
-        counts.eth_getBlockByNumber++;
-        return reply({ timestamp: "0x7d0" });
-      }
-      if (method === "eth_call") {
-        counts.eth_call++;
-        const sel = params[0]?.data;
-        if (sel === SEL.owner) return reply(addrTopic(owner));
-        if (sel === SEL.issuer) return reply(addrTopic(ISSUER_1));
-        if (sel === SEL.issuerEpoch) return reply(dataWords(1));
-      }
-      if (method === "eth_getLogs") {
-        counts.eth_getLogs++;
-        return reply(logs);
-      }
-      return reply(null);
-    });
+    res.writeHead(200, { "content-type": "application/json" });
+    const items = from <= 8 && 8 <= to
+      ? [{ transactionHash: "0x11", blockNumber: "0x8", logIndex: "0x0", topics: [], data: "0x" }]
+      : [];
+    res.end(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: items }));
+  }, async url => {
+    const out = [];
+    await getLogsAdaptive(url, ISSUER_1, 0, 10, out, { tries: 3, backoffMs: 5, timeoutMs: 2000 });
+    assert.equal(out.length, 1);
+    assert.equal(out[0].blockNumber, "0x8");
+    assert.equal(calls413, 3);
   });
 
-  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
-  const { port } = server.address();
-  const rpcUrl = `http://127.0.0.1:${port}`;
-  try {
-    // 1) With --now and log.blockTimestamp present, eth_getBlockByNumber is never called.
-    const res = await execFileAsync(process.execPath, [
-      SCRIPT_PATH, "--contract", contract, "--rpc", rpcUrl, "--from-block", "0", "--to-block", "25", "--now", "2000"
-    ], { encoding: "utf8" });
-    const report = JSON.parse(res.stdout);
-    assert.equal(report.nowSec, 2000);
-    assert.equal(report.counts.suspendedRecords, 1);
-    assert.equal(counts.eth_getBlockByNumber, 0);
-    assert.equal(counts.eth_getLogs, 1);
-
-    // 2) Exceeding --max-blocks fails before eth_getLogs, eth_getBlockByNumber, or eth_call.
-    counts.eth_getBlockByNumber = 0;
-    counts.eth_getLogs = 0;
-    counts.eth_call = 0;
+  // 2) Single-block HTTP 413 (from === to) cannot bisect further and throws
+  let singleCalls = 0;
+  await withMockRpc((_req, res) => {
+    singleCalls++;
+    res.writeHead(413, { "content-type": "text/plain" });
+    res.end("payload too large");
+  }, async url => {
     await assert.rejects(
-      execFileAsync(process.execPath, [
-        SCRIPT_PATH, "--contract", contract, "--rpc", rpcUrl, "--from-block", "0", "--to-block", "25", "--max-blocks", "10", "--now", "2000"
-      ], { encoding: "utf8" }),
-      /block span \(26\) exceeds --max-blocks limit \(10\)/
+      () => getLogsAdaptive(url, ISSUER_1, 5, 5, [], { tries: 2, backoffMs: 5, timeoutMs: 2000 }),
+      /RPC HTTP 413 for eth_getLogs/
     );
-    assert.equal(counts.eth_getLogs, 0);
-    assert.equal(counts.eth_getBlockByNumber, 0);
-    assert.equal(counts.eth_call, 0);
+    assert.equal(singleCalls, 1);
+  });
+});
 
-    // 3) Exceeding --max-logs aborts cleanly.
-    await assert.rejects(
-      execFileAsync(process.execPath, [
-        SCRIPT_PATH, "--contract", contract, "--rpc", rpcUrl, "--from-block", "0", "--to-block", "25", "--max-logs", "1", "--now", "2000"
-      ], { encoding: "utf8" }),
-      /exceeded maxLogs limit \(1\)/
-    );
-  } finally {
-    await new Promise(resolve => server.close(resolve));
-  }
+test("rpc handles null rejections and decodeLog/replayRegistryEvents reject malformed inputs", async () => {
+  await assert.rejects(
+    () => rpc("https://user:secret@rpc.example.com/v2/mykey", "eth_chainId", [], { tries: 1, backoffMs: 1 }, async () => {
+      throw null;
+    }),
+    /null/
+  );
+
+  assert.throws(
+    () => decodeLog({ topics: [TOPIC.Revoked, "0x" + "11".repeat(32)], blockNumber: "not-hex", logIndex: "0x0", data: "0x" }),
+    /log\.blockNumber must be a 0x-hex integer/
+  );
+  assert.throws(
+    () => decodeLog({
+      topics: [TOPIC.EnrollmentOffered, "0x" + "11".repeat(32), "0x" + "0".repeat(24) + "aa".repeat(20)],
+      blockNumber: "0x1",
+      logIndex: "0x0",
+      data: "0x" + "0".repeat(63) + "1" + "f".repeat(64) + "0".repeat(63) + "1"
+    }),
+    /exceeds safe integer range/
+  );
+  assert.throws(() => replayRegistryEvents(null), /events must be an array/);
+  assert.throws(() => replayRegistryEvents([], { nowSec: Number.NaN }), /nowSec must be a non-negative finite number/);
+  assert.throws(() => replayRegistryEvents([], { nowSec: -1 }), /nowSec must be a non-negative finite number/);
 });

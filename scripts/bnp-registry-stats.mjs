@@ -56,7 +56,13 @@ const word = (dataHex, idx) => {
   }
   return chunk;
 };
-const uintWord = (dataHex, idx) => Number(BigInt("0x" + word(dataHex, idx)));
+const uintWord = (dataHex, idx) => {
+  const n = Number(BigInt("0x" + word(dataHex, idx)));
+  if (!Number.isSafeInteger(n)) {
+    throw new Error(`log data word ${idx} exceeds safe integer range`);
+  }
+  return n;
+};
 const iso = s => new Date(s * 1000).toISOString();
 
 const requireTopic = (l, idx, eventName) => {
@@ -113,10 +119,6 @@ function validateHttpUrl(rawUrl) {
   }
 }
 
-const DEFAULT_BLOCK_CONCURRENCY = 8;
-const DEFAULT_MAX_BLOCKS = 1_000_000;
-const DEFAULT_MAX_LOGS = 100_000;
-
 function parseNonNegInt(raw, flagName) {
   if (typeof raw === "boolean" || !/^\d+$/.test(String(raw))) {
     throw new Error(`${flagName} must be a non-negative integer`);
@@ -128,14 +130,6 @@ function parseNonNegInt(raw, flagName) {
   return n;
 }
 
-function parsePositiveInt(raw, flagName) {
-  const n = parseNonNegInt(raw, flagName);
-  if (n < 1) {
-    throw new Error(`${flagName} must be a positive integer`);
-  }
-  return n;
-}
-
 export const USAGE = `Usage: node scripts/bnp-registry-stats.mjs --contract <0x...> [options]
 
 Options:
@@ -143,8 +137,6 @@ Options:
   --rpc <url>              JSON-RPC URL (default: $RPC_URL or https://bsc-rpc.publicnode.com)
   --from-block <n>         Start block number (default: 0)
   --to-block <n|latest>    End block number or "latest" (default: latest)
-  --max-blocks <n>         Max block span per run (default: ${DEFAULT_MAX_BLOCKS})
-  --max-logs <n>           Max logs buffered per run (default: ${DEFAULT_MAX_LOGS})
   --initial-issuer <addr>  Initial issuer address if not inferable from logs
   --now <unix-sec>         Evaluation timestamp in seconds (default: toBlock timestamp)
   --out <file>             Write JSON report to file instead of stdout
@@ -211,13 +203,7 @@ export function parseCliArgs(argv = process.argv.slice(2), env = process.env) {
   const nowRaw = getVal("--now", null);
   const nowSec = nowRaw === null ? null : parseNonNegInt(nowRaw, "--now");
 
-  const maxBlocksRaw = getVal("--max-blocks", null);
-  const maxBlocks = maxBlocksRaw === null ? DEFAULT_MAX_BLOCKS : parsePositiveInt(maxBlocksRaw, "--max-blocks");
-
-  const maxLogsRaw = getVal("--max-logs", null);
-  const maxLogs = maxLogsRaw === null ? DEFAULT_MAX_LOGS : parsePositiveInt(maxLogsRaw, "--max-logs");
-
-  return { help: false, contract: contract.toLowerCase(), initialIssuer, rpcUrl, out: out ?? "", fromBlock, toBlock, nowSec, maxBlocks, maxLogs };
+  return { help: false, contract: contract.toLowerCase(), initialIssuer, rpcUrl, out: out ?? "", fromBlock, toBlock, nowSec };
 }
 
 export function decodeLog(l, ts = 0, from = null) {
@@ -228,8 +214,8 @@ export function decodeLog(l, ts = 0, from = null) {
   const e = {
     event: name,
     txHash: l.transactionHash ?? null,
-    blockNumber: l.blockNumber != null ? num(l.blockNumber) : null,
-    logIndex: l.logIndex != null ? num(l.logIndex) : null,
+    blockNumber: l.blockNumber != null ? requireHexInt(l.blockNumber, "log.blockNumber") : null,
+    logIndex: l.logIndex != null ? requireHexInt(l.logIndex, "log.logIndex") : null,
     time: iso(ts),
     timestamp: ts,
     txFrom: from
@@ -258,6 +244,12 @@ export function decodeLog(l, ts = 0, from = null) {
 }
 
 export function replayRegistryEvents(events, { nowSec = Math.floor(Date.now() / 1000), initialIssuer = null, initialEpoch = 1, onChainEpoch = null } = {}) {
+  if (!Array.isArray(events)) {
+    throw new Error("events must be an array");
+  }
+  if (typeof nowSec !== "number" || !Number.isFinite(nowSec) || nowSec < 0) {
+    throw new Error("nowSec must be a non-negative finite number");
+  }
   let issuer = initialIssuer ? initialIssuer.toLowerCase() : null;
   let issuerEpoch = Number.isInteger(initialEpoch) && initialEpoch >= 1 ? initialEpoch : 1;
   let issuerRotations = 0;
@@ -497,10 +489,10 @@ export async function rpc(rpcUrl, method, params, opts = {}, fetchImpl = fetch) 
       }
       return j.result;
     } catch (e) {
-      if (e.rpcError || e.nonRetryable || a >= tries - 1) {
-        const err = (e.name === "TimeoutError" || e.name === "AbortError")
+      if (e?.rpcError || e?.nonRetryable || a >= tries - 1) {
+        const err = (e?.name === "TimeoutError" || e?.name === "AbortError")
           ? new Error(`RPC timeout after ${timeoutMs}ms for ${method}`, { cause: e })
-          : e;
+          : (e instanceof Error ? e : new Error(String(e)));
         if (typeof err?.message === "string" && rpcUrl && err.message.includes(rpcUrl)) {
           err.message = err.message.split(rpcUrl).join(sanitizeRpcUrl(rpcUrl));
         }
@@ -511,6 +503,8 @@ export async function rpc(rpcUrl, method, params, opts = {}, fetchImpl = fetch) 
   }
 }
 
+const DEFAULT_BLOCK_CONCURRENCY = 8;
+const DEFAULT_MAX_LOGS = 100_000;
 const RANGE_ERROR_RE = /range|limit|exceed|too many|too wide|too large|more than|response size|timeout|window/i;
 
 export function isRangeLimitError(err) {
@@ -549,7 +543,7 @@ export async function getLogsAdaptive(rpcUrl, contract, from, to, out, opts = {}
     }
     out.push(...logs);
   } catch (e) {
-    if (e.nonRetryable || to <= from || !isRangeLimitError(e)) throw e;
+    if (!isRangeLimitError(e) || to <= from) throw e;
     const mid = Math.floor((from + to) / 2);
     await getLogsAdaptive(rpcUrl, contract, from, mid, out, opts);
     await getLogsAdaptive(rpcUrl, contract, mid + 1, to, out, opts);
@@ -558,7 +552,7 @@ export async function getLogsAdaptive(rpcUrl, contract, from, to, out, opts = {}
 
 const isAddress = v => /^0x[0-9a-fA-F]{40}$/.test(String(v ?? ""));
 
-const VALUE_FLAGS = new Set(["--contract", "--rpc", "--from-block", "--to-block", "--max-blocks", "--max-logs", "--initial-issuer", "--now", "--out"]);
+const VALUE_FLAGS = new Set(["--contract", "--rpc", "--from-block", "--to-block", "--initial-issuer", "--now", "--out"]);
 
 export function parseArgs(argv = process.argv.slice(2), env = process.env) {
   if (argv.includes("--help") || argv.includes("-h")) return { help: true };
@@ -715,41 +709,29 @@ async function main() {
     return;
   }
 
-  const [chainIdHex, latestHex] = await Promise.all([
-    rpc(opts.rpcUrl, "eth_chainId", []),
-    rpc(opts.rpcUrl, "eth_blockNumber", [])
-  ]);
-  const chainId = requireHexInt(chainIdHex, "eth_chainId");
-  const latest = requireHexInt(latestHex, "eth_blockNumber");
+  const chainId = requireHexInt(await rpc(opts.rpcUrl, "eth_chainId", []), "eth_chainId");
+  const latest = requireHexInt(await rpc(opts.rpcUrl, "eth_blockNumber", []), "eth_blockNumber");
   const toBlock = opts.toBlock === "latest" ? latest : Math.min(latest, opts.toBlock);
   if (opts.fromBlock > toBlock) {
     throw new Error(`--from-block (${opts.fromBlock}) exceeds target block (${toBlock})`);
   }
-  const blockSpan = toBlock - opts.fromBlock + 1;
-  if (blockSpan > opts.maxBlocks) {
-    throw new Error(`block span (${blockSpan}) exceeds --max-blocks limit (${opts.maxBlocks}); narrow --from-block/--to-block or raise --max-blocks`);
-  }
-
-  let latestBlockTs = null;
-  if (opts.nowSec === null) {
-    const latestBlock = requireBlock(
-      await rpc(opts.rpcUrl, "eth_getBlockByNumber", [hex(toBlock), false]),
-      toBlock
-    );
-    latestBlockTs = requireHexInt(latestBlock.timestamp, `block[${toBlock}].timestamp`);
-  }
+  const latestBlock = requireBlock(
+    await rpc(opts.rpcUrl, "eth_getBlockByNumber", [hex(toBlock), false]),
+    toBlock
+  );
+  const latestBlockTs = requireHexInt(latestBlock.timestamp, `block[${toBlock}].timestamp`);
   const nowSec = opts.nowSec ?? latestBlockTs;
 
   const call = (sel, blockTag = hex(toBlock)) => rpc(opts.rpcUrl, "eth_call", [{ to: opts.contract, data: sel }, blockTag]);
   const [onChainOwner, onChainIssuer, onChainEpoch] = await Promise.all([
     call(SEL.owner).then(r => requireAddressResult(r, "owner()", opts.contract)),
     call(SEL.issuer).then(r => requireAddressResult(r, "issuer()", opts.contract)),
-    call(SEL.issuerEpoch).then(r => num(requireWordResult(r, "issuerEpoch()", opts.contract)))
+    call(SEL.issuerEpoch).then(r => requireHexInt(requireWordResult(r, "issuerEpoch()", opts.contract), "issuerEpoch()"))
   ]);
 
   const raw = [];
   for (let from = opts.fromBlock; from <= toBlock; from += 10000) {
-    await getLogsAdaptive(opts.rpcUrl, opts.contract, from, Math.min(from + 9999, toBlock), raw, { maxLogs: opts.maxLogs });
+    await getLogsAdaptive(opts.rpcUrl, opts.contract, from, Math.min(from + 9999, toBlock), raw);
   }
   const keyed = [];
   for (const l of raw) {
@@ -766,15 +748,12 @@ async function main() {
   }
   keyed.sort((a, b) => a.bn - b.bn || a.li - b.li);
 
-  const blockTime = new Map();
-  if (latestBlockTs !== null) {
-    blockTime.set(toBlock, latestBlockTs);
-  }
+  const blockTime = { [toBlock]: latestBlockTs };
   const missingBlocks = new Set();
   for (const { l, bn } of keyed) {
-    if (blockTime.has(bn)) continue;
+    if (bn in blockTime) continue;
     if (l.blockTimestamp != null) {
-      blockTime.set(bn, requireHexInt(l.blockTimestamp, `log.blockTimestamp@${bn}`));
+      blockTime[bn] = requireHexInt(l.blockTimestamp, `log.blockTimestamp@${bn}`);
       // A later log can supply the timestamp for the entire block.
       missingBlocks.delete(bn);
     } else {
@@ -786,9 +765,9 @@ async function main() {
       await rpc(opts.rpcUrl, "eth_getBlockByNumber", [hex(bn), false]),
       bn
     );
-    blockTime.set(bn, requireHexInt(blk.timestamp, `block[${bn}].timestamp`));
+    blockTime[bn] = requireHexInt(blk.timestamp, `block[${bn}].timestamp`);
   });
-  const events = keyed.map(({ l, bn }) => decodeLog(l, blockTime.get(bn), null));
+  const events = keyed.map(({ l, bn }) => decodeLog(l, blockTime[bn], null));
   const result = buildStatsReport({
     rpcUrl: sanitizeRpcUrl(opts.rpcUrl),
     chainId,

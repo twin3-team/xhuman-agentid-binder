@@ -478,6 +478,20 @@ test("E2E CLI scans JSON-RPC, bisects wide log ranges, infers initialIssuer, and
     assert.equal(stdoutReport.counts.expiredRecords, 1);
     assert.equal(stdoutReport.counts.pendingAcceptableOffers, 1);
 
+    // A node behind the requested end block must not look like a complete scan.
+    assert.doesNotMatch(res1.stderr, /WARNING: Requested block/);
+    assert.doesNotMatch(res2.stderr, /WARNING: Requested block/);
+    const limited = await runCli([
+      "--contract", CONTRACT, "--rpc", rpcUrl, "--to-block", "30"
+    ]);
+    const partial = JSON.parse(limited.stdout);
+    assert.deepEqual(partial.scannedBlocks, { from: 0, to: 25 });
+    assert.deepEqual(partial.counts, report.counts);
+    assert.equal(partial.diagnostics.warnings.length, 1);
+    const [warning] = partial.diagnostics.warnings;
+    assert.match(warning, /Requested block 30.*through block 25.*Retry/);
+    assert.ok(limited.stderr.split("\n").includes(`WARNING: ${warning}`));
+
     // 3) Historical snapshots immediately before and at registration.
     // The later Enterprise offer at block 20 must appear in neither report.
     for (const [target, timestamp, active, pending] of [[10, 1000, 0, 1], [11, 1100, 1, 0]]) {

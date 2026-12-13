@@ -719,6 +719,12 @@ async function main() {
     initialIssuer: opts.initialIssuer
   });
 
+  if (opts.toBlock !== "latest" && opts.toBlock > latest) {
+    const warning = `Requested block ${opts.toBlock} is unavailable on this node. The report includes data only through block ${toBlock}. Retry when the node reaches block ${opts.toBlock}.`;
+    result.diagnostics.warnings.push(warning);
+    console.error("WARNING:", warning);
+  }
+
   const text = JSON.stringify(result, null, 2);
   if (opts.out) writeFileSync(opts.out, text + "\n");
   else console.log(text);

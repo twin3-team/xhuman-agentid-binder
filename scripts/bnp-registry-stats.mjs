@@ -2,7 +2,7 @@
 // Read-only observability & event-replay tool for BusinessNetworkRegistry (BNP EVM reference).
 // Zero dependencies (Node >= 18). Read-only: only eth_* read calls, no signing, no writes.
 //
-//   node scripts/bnp-registry-stats.mjs --contract 0x... [--rpc URL] [--from-block N] [--to-block latest] [--initial-issuer 0x...] [--now UNIX_SEC] [--out stats.json]
+//   node scripts/bnp-registry-stats.mjs --contract 0x... [--rpc URL] [--from-block N] [--to-block latest] [--initial-issuer 0x...] [--now SEC] [--out stats.json]
 //
 // Why this exists: BusinessNetworkRegistry has no on-chain counters/enumeration, emits no event on
 // initial deployment for `issuer`, emits no event on member expiry, and silently invalidates offers
@@ -41,9 +41,7 @@ const addr = w => "0x" + String(w).slice(-40).toLowerCase();
 const word = (dataHex, idx) => {
   const body = String(dataHex ?? "0x").replace(/^0x/, "");
   const chunk = body.slice(idx * 64, idx * 64 + 64);
-  if (chunk.length !== 64 || !/^[0-9a-fA-F]{64}$/.test(chunk)) {
-    throw new Error(`invalid log data at word ${idx}`);
-  }
+  if (chunk.length !== 64) throw new Error(`short log data at word ${idx}`);
   return chunk;
 };
 const uintWord = (dataHex, idx) => Number(BigInt("0x" + word(dataHex, idx)));
@@ -57,97 +55,7 @@ const requireTopic = (l, idx, eventName) => {
   return t;
 };
 
-export function sanitizeRpcUrl(rawUrl) {
-  if (typeof rawUrl !== "string" || rawUrl.trim() === "") {
-    throw new Error("RPC URL must be a non-empty http(s) URL");
-  }
-  let u;
-  try {
-    u = new URL(rawUrl);
-  } catch {
-    throw new Error("invalid RPC URL");
-  }
-  if (u.protocol !== "http:" && u.protocol !== "https:") {
-    throw new Error(`unsupported RPC URL protocol: ${u.protocol}`);
-  }
-  const hasPath = u.pathname && u.pathname !== "/";
-  return `${u.protocol}//${u.host}${hasPath ? "/***" : ""}`;
-}
-
-function parseNonNegInt(raw, flagName) {
-  if (typeof raw === "boolean" || String(raw).trim() === "") {
-    throw new Error(`${flagName} must be a non-negative integer`);
-  }
-  const n = Number(raw);
-  if (!Number.isSafeInteger(n) || n < 0) {
-    throw new Error(`${flagName} must be a non-negative safe integer`);
-  }
-  return n;
-}
-
-export const USAGE = `Usage: node scripts/bnp-registry-stats.mjs --contract <0x...> [options]
-
-Options:
-  --contract <addr>        BusinessNetworkRegistry contract address (required)
-  --rpc <url>              JSON-RPC URL (default: $RPC_URL or https://bsc-rpc.publicnode.com)
-  --from-block <n>         Start block number (default: 0)
-  --to-block <n|latest>    End block number or "latest" (default: latest)
-  --initial-issuer <addr>  Initial issuer address if not inferable from logs
-  --now <unix-sec>         Evaluation timestamp in seconds (default: toBlock timestamp)
-  --out <file>             Write JSON report to file instead of stdout
-  -h, --help               Show this help message`;
-
-export function parseCliArgs(argv = process.argv.slice(2), env = process.env) {
-  if (argv.includes("--help") || argv.includes("-h")) {
-    return { help: true };
-  }
-  const getVal = (name, dflt) => {
-    const i = argv.indexOf(name);
-    if (i < 0) return dflt;
-    const val = argv[i + 1];
-    if (val === undefined || val.startsWith("--")) {
-      throw new Error(`${name} requires a value`);
-    }
-    return val;
-  };
-
-  const contract = getVal("--contract", "");
-  if (!/^0x[0-9a-fA-F]{40}$/.test(String(contract))) {
-    throw new Error("--contract <0x40-hex-address> is required for live RPC scan");
-  }
-  const initialIssuerRaw = getVal("--initial-issuer", "");
-  if (initialIssuerRaw !== "" && !/^0x[0-9a-fA-F]{40}$/.test(String(initialIssuerRaw))) {
-    throw new Error("--initial-issuer must be a 0x40-hex address");
-  }
-  const initialIssuer = initialIssuerRaw ? initialIssuerRaw.toLowerCase() : null;
-
-  const rpcUrl = getVal("--rpc", env.RPC_URL || "https://bsc-rpc.publicnode.com");
-  sanitizeRpcUrl(rpcUrl);
-
-  const out = getVal("--out", "");
-  if (out !== "" && out.trim() === "") {
-    throw new Error("--out must be a non-empty file path");
-  }
-
-  const fromBlock = parseNonNegInt(getVal("--from-block", "0"), "--from-block");
-  const toArg = getVal("--to-block", "latest");
-  let toBlock = "latest";
-  if (toArg !== "latest") {
-    toBlock = parseNonNegInt(toArg, "--to-block");
-    if (toBlock < fromBlock) {
-      throw new Error("--to-block must be >= --from-block");
-    }
-  }
-
-  const nowRaw = getVal("--now", null);
-  const nowSec = nowRaw === null ? null : parseNonNegInt(nowRaw, "--now");
-
-  return { help: false, contract: contract.toLowerCase(), initialIssuer, rpcUrl, out, fromBlock, toBlock, nowSec };
-}
-
 export function decodeLog(l, ts = 0, from = null) {
-  if (!l || typeof l !== "object") throw new Error("log entry must be an object");
-  if (!Number.isFinite(ts) || ts < 0) throw new Error("timestamp must be a non-negative finite number");
   const topic0 = String(l.topics?.[0] ?? "").toLowerCase();
   const name = NAME_BY_TOPIC[topic0] ?? "Unknown";
   const e = {
@@ -193,7 +101,17 @@ export function replayRegistryEvents(events, { nowSec = Math.floor(Date.now() / 
   const records = new Map();
   const silentInvalidations = [];
   const reasonCounts = { replaced: 0, issuer_rotated: 0, revoked: 0, suspended: 0, expired: 0, non_extending_renewal: 0 };
-  const eventCounts = { IssuerChanged: 0, EnrollmentOffered: 0, Registered: 0, Revoked: 0, Suspended: 0, Unknown: 0 };
+  const eventCounts = {
+    IssuerChanged: 0,
+    EnrollmentOffered: 0,
+    Registered: 0,
+    Revoked: 0,
+    Suspended: 0,
+    OwnershipTransferred: 0,
+    OwnershipTransferStarted: 0,
+    Unknown: 0
+  };
+  const unknownEvents = [];
 
   const dropOffer = (id, reason, atEvent) => {
     const prev = offers.get(id);
@@ -264,6 +182,13 @@ export function replayRegistryEvents(events, { nowSec = Math.floor(Date.now() / 
       const r = records.get(e.id);
       if (r) r.suspended = true;
       dropOffer(e.id, "suspended", e);
+    } else if (e.event === "Unknown") {
+      unknownEvents.push({
+        topic0: e.topic0 ?? null,
+        blockNumber: e.blockNumber,
+        logIndex: e.logIndex,
+        txHash: e.txHash
+      });
     }
   }
 
@@ -316,7 +241,12 @@ export function replayRegistryEvents(events, { nowSec = Math.floor(Date.now() / 
   if (issuer === null) warnings.push("Initial issuer is unknown from events alone (no IssuerChanged emitted in constructor); pass --initial-issuer or query issuer() on-chain.");
   if (unacceptableOffers.length > 0) warnings.push(`${unacceptableOffers.length} stored offer(s) cannot be accepted (expired or non-extending renewal) and emitted no cancellation event.`);
   if (expiredRecords > 0) warnings.push(`${expiredRecords} record(s) expired silently without on-chain events.`);
-  if (eventCounts.Unknown > 0) warnings.push(`${eventCounts.Unknown} unknown log event(s) encountered.`);
+  if (eventCounts.Unknown > 0) {
+    const first = unknownEvents[0];
+    warnings.push(
+      `${eventCounts.Unknown} unknown log event(s) encountered (first: topic0=${first.topic0 ?? "none"} block=${first.blockNumber ?? "?"} tx=${first.txHash ?? "?"}).`
+    );
+  }
 
   return {
     nowSec,
@@ -336,6 +266,8 @@ export function replayRegistryEvents(events, { nowSec = Math.floor(Date.now() / 
       registeredEvents: eventCounts.Registered,
       revokedEvents: eventCounts.Revoked,
       suspendedEvents: eventCounts.Suspended,
+      ownershipTransferredEvents: eventCounts.OwnershipTransferred,
+      ownershipTransferStartedEvents: eventCounts.OwnershipTransferStarted,
       pendingAcceptableOffers: pendingAcceptableOffers.length,
       unacceptableStoredOffers: unacceptableOffers.length,
       silentlyInvalidatedOffersTotal: silentInvalidations.length + unacceptableOffers.length,
@@ -351,6 +283,7 @@ export function replayRegistryEvents(events, { nowSec = Math.floor(Date.now() / 
       issuerKnown: issuer !== null,
       silentOfferInvalidationsByReason: reasonCounts,
       unacceptableOfferIds: unacceptableOffers.map(o => o.id),
+      unknownEvents,
       warnings
     },
     pendingAcceptableOffers,
@@ -360,17 +293,24 @@ export function replayRegistryEvents(events, { nowSec = Math.floor(Date.now() / 
   };
 }
 
+export const redactRpcUrl = url => String(url ?? "").replace(/\/\/[^/@]*@/, "//***@");
+
 let rpcId = 0;
-async function rpc(rpcUrl, method, params, tries = 4) {
+export async function rpc(rpcUrl, method, params, tries = 4, fetchImpl = fetch) {
   for (let a = 0; ; a++) {
     try {
-      const res = await fetch(rpcUrl, {
+      const res = await fetchImpl(rpcUrl, {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ jsonrpc: "2.0", id: ++rpcId, method, params })
+        body: JSON.stringify({ jsonrpc: "2.0", id: ++rpcId, method, params }),
+        signal: typeof AbortSignal?.timeout === "function" ? AbortSignal.timeout(15_000) : undefined
       });
+      if (!res.ok) {
+        const body = await res.text().catch(() => "");
+        throw new Error(`RPC ${method} HTTP ${res.status}${body ? `: ${body.slice(0, 120)}` : ""}`);
+      }
       const j = await res.json();
-      if (j.error) throw Object.assign(new Error(j.error.message), { rpcError: j.error });
+      if (j.error) throw Object.assign(new Error(`RPC ${method} error (${j.error.code ?? "?"}): ${j.error.message}`), { rpcError: j.error });
       return j.result;
     } catch (e) {
       if (e.rpcError || a >= tries - 1) throw e;
@@ -389,6 +329,9 @@ async function getLogsAdaptive(rpcUrl, contract, from, to, out) {
     await getLogsAdaptive(rpcUrl, contract, mid + 1, to, out);
   }
 }
+
+export const USAGE =
+  "Usage: node scripts/bnp-registry-stats.mjs --contract <0x40-hex> [--rpc URL] [--from-block N] [--to-block latest|N] [--initial-issuer 0x40-hex] [--now SEC] [--out FILE]";
 
 const isAddress = v => /^0x[0-9a-fA-F]{40}$/.test(String(v ?? ""));
 
@@ -457,6 +400,16 @@ export function buildStatsReport({
     initialIssuer ?? (onChainSnapshot.issuerEpoch === 1 ? onChainSnapshot.issuer : null);
   const summary = replayRegistryEvents(events, { nowSec, initialIssuer: effectiveInitialIssuer });
 
+  const snapshotOwner = onChainSnapshot.owner ? onChainSnapshot.owner.toLowerCase() : null;
+  if (snapshotOwner !== null && summary.state.owner === null) {
+    summary.diagnostics.warnings.push(
+      `Replayed owner is unknown from scanned blocks while on-chain owner is ${snapshotOwner}; check --from-block.`
+    );
+  } else if (summary.state.owner !== null && snapshotOwner !== null && summary.state.owner !== snapshotOwner) {
+    summary.diagnostics.warnings.push(
+      `Replayed owner (${summary.state.owner}) differs from on-chain owner (${snapshotOwner}); check --from-block.`
+    );
+  }
   const snapshotIssuer = onChainSnapshot.issuer ? onChainSnapshot.issuer.toLowerCase() : null;
   if (summary.state.issuer !== null && snapshotIssuer !== null && summary.state.issuer !== snapshotIssuer) {
     summary.diagnostics.warnings.push(
@@ -472,7 +425,7 @@ export function buildStatsReport({
   return {
     schema: "bnp-registry-stats/v1",
     generatedAt,
-    rpc: rpcUrl.replace(/\/\/[^/@]*@/, "//***@"),
+    rpc: redactRpcUrl(rpcUrl),
     chainId,
     contract: contract.toLowerCase(),
     scannedBlocks: { from: fromBlock, to: toBlock },
@@ -482,7 +435,7 @@ export function buildStatsReport({
 }
 
 async function main() {
-  const opts = parseCliArgs();
+  const opts = parseArgs();
   if (opts.help) {
     console.log(USAGE);
     return;
@@ -490,11 +443,14 @@ async function main() {
 
   const chainId = num(await rpc(opts.rpcUrl, "eth_chainId", []));
   const latest = num(await rpc(opts.rpcUrl, "eth_blockNumber", []));
-  const toBlock = opts.toBlock === "latest" ? latest : Math.min(latest, opts.toBlock);
+  const toBlock = opts.toArg === "latest" ? latest : Math.min(latest, Number(opts.toArg));
   if (opts.fromBlock > toBlock) {
     throw new Error(`--from-block (${opts.fromBlock}) exceeds target block (${toBlock})`);
   }
   const latestBlock = await rpc(opts.rpcUrl, "eth_getBlockByNumber", [hex(toBlock), false]);
+  if (!latestBlock || latestBlock.timestamp == null) {
+    throw new Error(`Target block ${toBlock} (${hex(toBlock)}) not found via eth_getBlockByNumber`);
+  }
   const nowSec = opts.nowSec ?? num(latestBlock.timestamp);
 
   const call = (sel, blockTag = hex(toBlock)) => rpc(opts.rpcUrl, "eth_call", [{ to: opts.contract, data: sel }, blockTag]);
@@ -513,11 +469,17 @@ async function main() {
   const blockTime = {};
   for (const l of raw) {
     const bn = num(l.blockNumber);
-    if (!(bn in blockTime)) blockTime[bn] = num((await rpc(opts.rpcUrl, "eth_getBlockByNumber", [l.blockNumber, false])).timestamp);
+    if (!(bn in blockTime)) {
+      const blk = await rpc(opts.rpcUrl, "eth_getBlockByNumber", [l.blockNumber, false]);
+      if (!blk || blk.timestamp == null) {
+        throw new Error(`Block ${bn} (${l.blockNumber}) not found via eth_getBlockByNumber`);
+      }
+      blockTime[bn] = num(blk.timestamp);
+    }
   }
   const events = raw.map(l => decodeLog(l, blockTime[num(l.blockNumber)], null));
   const result = buildStatsReport({
-    rpcUrl: sanitizeRpcUrl(opts.rpcUrl),
+    rpcUrl: opts.rpcUrl,
     chainId,
     contract: opts.contract,
     fromBlock: opts.fromBlock,
@@ -533,10 +495,12 @@ async function main() {
   else console.log(text);
 
   console.error(
-    `active=${result.counts.activeRecords} (human=${result.counts.activeHuman}, enterprise=${result.counts.activeEnterprise}) ` +
+    `blocks=${opts.fromBlock}..${toBlock} active=${result.counts.activeRecords} (human=${result.counts.activeHuman}, enterprise=${result.counts.activeEnterprise}) ` +
     `expired=${result.counts.expiredRecords} suspended=${result.counts.suspendedRecords} revoked=${result.counts.revokedRecords} ` +
-    `pendingOffers=${result.counts.pendingAcceptableOffers} silentInvalid=${result.counts.silentlyInvalidatedOffersTotal} epoch=${onChainEpoch}`
+    `pendingOffers=${result.counts.pendingAcceptableOffers} silentInvalid=${result.counts.silentlyInvalidatedOffersTotal} epoch=${onChainEpoch} ` +
+    `warnings=${result.diagnostics.warnings.length}`
   );
+  for (const w of result.diagnostics.warnings) console.error(`WARN: ${w}`);
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

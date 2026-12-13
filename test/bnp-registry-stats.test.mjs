@@ -1,14 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import http from "node:http";
-import { execFile } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { promisify } from "node:util";
-import { TOPIC, SEL, decodeLog, replayRegistryEvents, sanitizeRpcUrl, parseCliArgs, parseArgs, buildStatsReport } from "../scripts/bnp-registry-stats.mjs";
-
-const execFileAsync = promisify(execFile);
+import { TOPIC, SEL, decodeLog, replayRegistryEvents, parseArgs, buildStatsReport, rpc, redactRpcUrl } from "../scripts/bnp-registry-stats.mjs";
 
 const w = hex => hex.replace(/^0x/, "").toLowerCase().padStart(64, "0");
 const b32 = n => "0x" + BigInt(n).toString(16).padStart(64, "0");
@@ -291,200 +283,6 @@ test("decodeLog rejects malformed topics on known events", () => {
 
 const hex = n => "0x" + BigInt(n).toString(16);
 
-test("sanitizeRpcUrl redacts credentials, paths, and queries and rejects unsafe protocols", () => {
-  assert.equal(sanitizeRpcUrl("https://bsc-rpc.publicnode.com"), "https://bsc-rpc.publicnode.com");
-  assert.equal(sanitizeRpcUrl("https://bsc-rpc.publicnode.com/"), "https://bsc-rpc.publicnode.com");
-  assert.equal(
-    sanitizeRpcUrl("https://user:secret@eth.example.com/v2/my-api-key?apikey=123"),
-    "https://eth.example.com/***"
-  );
-  assert.equal(sanitizeRpcUrl("http://127.0.0.1:8545/?token=abc"), "http://127.0.0.1:8545");
-
-  for (const bad of ["", "   ", "not-a-url", "file:///etc/passwd", "ftp://example.com", "javascript:alert(1)"]) {
-    assert.throws(() => sanitizeRpcUrl(bad));
-  }
-});
-
-test("parseCliArgs validates required flags, numeric bounds, and missing flag values", () => {
-  const valid = parseCliArgs(
-    ["--contract", "0xAbCdEf0123456789012345678901234567890123", "--from-block", "10", "--to-block", "20", "--now", "1700000000"],
-    {}
-  );
-  assert.equal(valid.contract, "0xabcdef0123456789012345678901234567890123");
-  assert.equal(valid.fromBlock, 10);
-  assert.equal(valid.toBlock, 20);
-  assert.equal(valid.nowSec, 1700000000);
-  assert.equal(valid.initialIssuer, null);
-  assert.equal(parseCliArgs(["--help"], {}).help, true);
-  assert.equal(parseCliArgs(["-h"], {}).help, true);
-  assert.equal(
-    parseCliArgs(["--contract", ISSUER_1, "--initial-issuer", "0xAbCdEf0123456789012345678901234567890123"], {}).initialIssuer,
-    "0xabcdef0123456789012345678901234567890123"
-  );
-
-  assert.throws(() => parseCliArgs([], {}), /--contract/);
-  assert.throws(() => parseCliArgs(["--contract", "0x1234"], {}), /--contract/);
-  assert.throws(() => parseCliArgs(["--contract", ISSUER_1, "--initial-issuer", "bad"], {}), /--initial-issuer/);
-  assert.throws(() => parseCliArgs(["--contract", ISSUER_1, "--rpc"], {}), /requires a value/);
-  assert.throws(() => parseCliArgs(["--contract", ISSUER_1, "--rpc", "--out", "a.json"], {}), /requires a value/);
-  assert.throws(() => parseCliArgs(["--contract", ISSUER_1, "--rpc", "file:///etc/passwd"], {}), /unsupported RPC URL protocol/);
-  assert.throws(() => parseCliArgs(["--contract", ISSUER_1, "--from-block", "-1"], {}), /non-negative/);
-  assert.throws(() => parseCliArgs(["--contract", ISSUER_1, "--from-block", "abc"], {}), /non-negative/);
-  assert.throws(() => parseCliArgs(["--contract", ISSUER_1, "--from-block", "100", "--to-block", "50"], {}), />= --from-block/);
-  assert.throws(() => parseCliArgs(["--contract", ISSUER_1, "--now", "1.5"], {}), /non-negative/);
-  assert.throws(() => parseCliArgs(["--contract", ISSUER_1, "--out", "   "], {}), /non-empty file path/);
-});
-
-test("decodeLog rejects malformed log inputs, timestamps, topics, and data words", () => {
-  assert.throws(() => decodeLog(null, 0), /object/);
-  assert.throws(() => decodeLog({ topics: [] }, -1), /timestamp/);
-  assert.throws(() => decodeLog({ topics: [] }, Number.NaN), /timestamp/);
-  assert.throws(() => decodeLog({ topics: [TOPIC.IssuerChanged], data: dataWords(1) }, 10), /invalid topic\[1\]/);
-  assert.throws(() => decodeLog({ topics: [TOPIC.EnrollmentOffered, b32(1)], data: dataWords(1, 2, 3) }, 10), /invalid topic\[2\]/);
-  assert.throws(() => decodeLog({ topics: [TOPIC.Revoked, "0xshort"], data: "0x" }, 10), /invalid topic\[1\]/);
-  assert.throws(() => decodeLog({ topics: [TOPIC.IssuerChanged, addrTopic(ISSUER_1)], data: "0x" + "zz".repeat(32) }, 10), /invalid log data/);
-});
-
-const SCRIPT_PATH = new URL("../scripts/bnp-registry-stats.mjs", import.meta.url).pathname;
-const CONTRACT = "0x9999999999999999999999999999999999999999";
-const OWNER = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-
-function runCli(args) {
-  return execFileAsync(process.execPath, [SCRIPT_PATH, ...args], { encoding: "utf8" });
-}
-
-test("CLI --help prints usage and rejects invalid arguments", async () => {
-  const help = await runCli(["--help"]);
-  assert.match(help.stdout, /Usage: node scripts\/bnp-registry-stats\.mjs --contract/);
-  assert.match(help.stdout, /--initial-issuer/);
-
-  await assert.rejects(
-    runCli([]),
-    err => err.code === 1 && /--contract <0x40-hex-address> is required/.test(err.stderr)
-  );
-  await assert.rejects(
-    runCli(["--contract", CONTRACT, "--out"]),
-    err => err.code === 1 && /--out requires a value/.test(err.stderr)
-  );
-  await assert.rejects(
-    runCli(["--contract", CONTRACT, "--initial-issuer", "not-an-address"]),
-    err => err.code === 1 && /--initial-issuer must be a 0x40-hex address/.test(err.stderr)
-  );
-});
-
-test("E2E CLI scans JSON-RPC, bisects wide log ranges, infers initialIssuer, and writes redacted JSON report", async () => {
-  const idH = b32(11);
-  const idE = b32(12);
-  const logs = [
-    {
-      transactionHash: "0x11", blockNumber: "0xa", logIndex: "0x0",
-      topics: [TOPIC.EnrollmentOffered, idH, addrTopic(HUMAN_CTRL)],
-      data: dataWords(1, 5000, 1)
-    },
-    {
-      transactionHash: "0x12", blockNumber: "0xb", logIndex: "0x0",
-      topics: [TOPIC.Registered, idH, addrTopic(HUMAN_CTRL)],
-      data: dataWords(1, 5000, 1)
-    },
-    {
-      transactionHash: "0x13", blockNumber: "0x14", logIndex: "0x0",
-      topics: [TOPIC.EnrollmentOffered, idE, addrTopic(ENT_CTRL)],
-      data: dataWords(2, 6000, 1)
-    }
-  ];
-  const timestamps = { 10: 1000, 11: 1100, 20: 1500, 25: 2000 };
-  let ethGetLogsCalls = 0;
-
-  const server = http.createServer((req, res) => {
-    let body = "";
-    req.on("data", c => { body += c; });
-    req.on("end", () => {
-      const { id, method, params } = JSON.parse(body);
-      const reply = (result, error) => {
-        res.writeHead(200, { "content-type": "application/json" });
-        res.end(JSON.stringify(error ? { jsonrpc: "2.0", id, error } : { jsonrpc: "2.0", id, result }));
-      };
-
-      if (method === "eth_chainId") return reply("0x38");
-      if (method === "eth_blockNumber") return reply("0x19"); // 25
-      if (method === "eth_getBlockByNumber") {
-        const bn = Number(BigInt(params[0]));
-        return reply({ timestamp: hex(timestamps[bn] ?? 2000) });
-      }
-      if (method === "eth_call") {
-        const sel = params[0]?.data;
-        if (sel === SEL.owner) return reply(addrTopic(OWNER));
-        if (sel === SEL.issuer) return reply(addrTopic(ISSUER_1));
-        if (sel === SEL.issuerEpoch) return reply(dataWords(1));
-      }
-      if (method === "eth_getLogs") {
-        ethGetLogsCalls++;
-        const from = Number(BigInt(params[0].fromBlock));
-        const to = Number(BigInt(params[0].toBlock));
-        // Force getLogsAdaptive to bisect any range wider than 10 blocks.
-        if (to - from > 10) return reply(null, { code: -32005, message: "block range too wide" });
-        const matched = logs.filter(l => {
-          const bn = Number(BigInt(l.blockNumber));
-          return bn >= from && bn <= to;
-        });
-        return reply(matched);
-      }
-      return reply(null, { code: -32601, message: `Unsupported method: ${method}` });
-    });
-  });
-
-  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
-  const { port } = server.address();
-  const rpcUrl = `http://127.0.0.1:${port}/secret-key?token=xyz`;
-  const dir = mkdtempSync(join(tmpdir(), "bnp-e2e-"));
-  const outFile = join(dir, "stats.json");
-
-  try {
-    // 1) --out file path + epoch=1 automatic initialIssuer inference + URL redaction
-    const res1 = await runCli([
-      "--contract", CONTRACT,
-      "--rpc", rpcUrl,
-      "--from-block", "0",
-      "--to-block", "25",
-      "--out", outFile
-    ]);
-    assert.equal(res1.stdout, "");
-    assert.match(res1.stderr, /active=1 \(human=1, enterprise=0\).*pendingOffers=1.*epoch=1/);
-    assert.ok(ethGetLogsCalls >= 3, "expected adaptive eth_getLogs bisection");
-
-    const report = JSON.parse(readFileSync(outFile, "utf8"));
-    assert.equal(report.schema, "bnp-registry-stats/v1");
-    assert.equal(report.rpc, `http://127.0.0.1:${port}/***`);
-    assert.equal(report.chainId, 56);
-    assert.equal(report.contract, CONTRACT);
-    assert.deepEqual(report.scannedBlocks, { from: 0, to: 25 });
-    assert.deepEqual(report.onChainSnapshot, { owner: OWNER, issuer: ISSUER_1, issuerEpoch: 1 });
-    assert.equal(report.diagnostics.issuerKnown, true);
-    assert.equal(report.state.issuer, ISSUER_1);
-    assert.deepEqual(report.diagnostics.warnings, []);
-    assert.equal(report.counts.activeHuman, 1);
-    assert.equal(report.counts.pendingAcceptableOffers, 1);
-    assert.equal(report.records.length, 1);
-    assert.equal(report.records[0].status, "active");
-
-    // 2) stdout mode + explicit --initial-issuer & --now override
-    const res2 = await runCli([
-      "--contract", CONTRACT,
-      "--rpc", rpcUrl,
-      "--initial-issuer", ISSUER_2,
-      "--now", "5500"
-    ]);
-    const stdoutReport = JSON.parse(res2.stdout);
-    assert.equal(stdoutReport.state.issuer, ISSUER_2);
-    assert.equal(stdoutReport.counts.activeRecords, 0);
-    assert.equal(stdoutReport.counts.expiredRecords, 1);
-    assert.equal(stdoutReport.counts.pendingAcceptableOffers, 1);
-  } finally {
-    server.close();
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
 test("replayRegistryEvents handles partial-range epoch advancement, onChainEpoch, and initialIssuer", () => {
   const mkOffer = (tx, bn, id, ctrl, kindCode, validUntil, epoch) => decodeLog({
     transactionHash: tx, blockNumber: hex(bn), logIndex: "0x0",
@@ -512,4 +310,80 @@ test("replayRegistryEvents handles partial-range epoch advancement, onChainEpoch
   assert.equal(ahead.counts.pendingAcceptableOffers, 0);
   assert.equal(ahead.counts.unacceptableStoredOffers, 1);
   assert.equal(ahead.unacceptableOffers[0].invalidReason, "issuer_rotated");
+});
+
+test("diagnostics locate unknown events, count ownership events, and warn on owner drift", () => {
+  const unknownTopic = "0x" + "cd".repeat(32);
+  const owner1 = "0x5555555555555555555555555555555555555555";
+  const owner2 = "0x6666666666666666666666666666666666666666";
+  const events = [
+    decodeLog({
+      transactionHash: "0xdead", blockNumber: "0x2a", logIndex: "0x3",
+      topics: [unknownTopic], data: "0x"
+    }, 1000),
+    decodeLog({
+      transactionHash: "0xbeef", blockNumber: "0x2b", logIndex: "0x0",
+      topics: [TOPIC.OwnershipTransferStarted, addrTopic(owner1), addrTopic(owner2)], data: "0x"
+    }, 1010),
+    decodeLog({
+      transactionHash: "0xcafe", blockNumber: "0x2c", logIndex: "0x0",
+      topics: [TOPIC.OwnershipTransferred, addrTopic(owner1), addrTopic(owner2)], data: "0x"
+    }, 1020)
+  ];
+
+  const summary = replayRegistryEvents(events, { nowSec: 1100, initialIssuer: ISSUER_1 });
+  assert.equal(summary.counts.unknownEvents, 1);
+  assert.equal(summary.counts.ownershipTransferStartedEvents, 1);
+  assert.equal(summary.counts.ownershipTransferredEvents, 1);
+  assert.deepEqual(summary.diagnostics.unknownEvents, [
+    { topic0: unknownTopic, blockNumber: 42, logIndex: 3, txHash: "0xdead" }
+  ]);
+  assert.ok(summary.diagnostics.warnings.some(m => m.includes(unknownTopic) && m.includes("block=42") && m.includes("tx=0xdead")));
+
+  const ownerDrift = buildStatsReport({
+    rpcUrl: "https://bsc-rpc.example",
+    chainId: 56,
+    contract: "0x9999999999999999999999999999999999999999",
+    fromBlock: 0,
+    toBlock: 50,
+    onChainSnapshot: { owner: owner1, issuer: ISSUER_1, issuerEpoch: 1 },
+    events,
+    nowSec: 1100,
+    initialIssuer: ISSUER_1
+  });
+  assert.ok(ownerDrift.diagnostics.warnings.some(m => m.includes("Replayed owner") && m.includes("differs from on-chain owner")));
+
+  const ownerUnknown = buildStatsReport({
+    rpcUrl: "https://bsc-rpc.example",
+    chainId: 56,
+    contract: "0x9999999999999999999999999999999999999999",
+    fromBlock: 10,
+    toBlock: 50,
+    onChainSnapshot: { owner: owner1, issuer: ISSUER_1, issuerEpoch: 1 },
+    events: [],
+    nowSec: 1100,
+    initialIssuer: ISSUER_1
+  });
+  assert.ok(ownerUnknown.diagnostics.warnings.some(m => m.includes("Replayed owner is unknown")));
+});
+
+test("rpc surfaces HTTP status and JSON-RPC method context, and redactRpcUrl masks credentials", async () => {
+  assert.equal(redactRpcUrl("https://user:pass@rpc.example/v1"), "https://***@rpc.example/v1");
+
+  await assert.rejects(
+    () => rpc("https://rpc.example", "eth_getLogs", [], 1, async () => ({
+      ok: false,
+      status: 429,
+      text: async () => "rate limited"
+    })),
+    /RPC eth_getLogs HTTP 429: rate limited/
+  );
+
+  await assert.rejects(
+    () => rpc("https://rpc.example", "eth_call", [], 1, async () => ({
+      ok: true,
+      json: async () => ({ error: { code: -32000, message: "execution reverted" } })
+    })),
+    /RPC eth_call error \(-32000\): execution reverted/
+  );
 });

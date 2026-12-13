@@ -142,11 +142,11 @@ Options:
   --out <file>             Write JSON report to file instead of stdout
   -h, --help               Show this help message`;
 
-const VALUE_FLAGS = new Set(["--contract", "--rpc", "--from-block", "--to-block", "--initial-issuer", "--now", "--out"]);
-const isAddress = v => /^0x[0-9a-fA-F]{40}$/.test(String(v ?? ""));
-
-function scanCliFlags(argv) {
-  const flags = new Map();
+export function parseCliArgs(argv = process.argv.slice(2), env = process.env) {
+  if (argv.includes("--help") || argv.includes("-h")) {
+    return { help: true };
+  }
+  const seen = new Set();
   for (let i = 0; i < argv.length; i++) {
     const token = argv[i];
     if (!token.startsWith("-")) {
@@ -155,25 +155,22 @@ function scanCliFlags(argv) {
     if (!VALUE_FLAGS.has(token)) {
       throw new Error(`unknown option: ${token}`);
     }
-    if (flags.has(token)) {
+    if (seen.has(token)) {
       throw new Error(`duplicate option: ${token}`);
     }
+    seen.add(token);
     const val = argv[i + 1];
     if (val === undefined || val.startsWith("--")) {
       throw new Error(`${token} requires a value`);
     }
-    flags.set(token, val);
     i++;
   }
-  return flags;
-}
 
-export function parseCliArgs(argv = process.argv.slice(2), env = process.env) {
-  if (argv.includes("--help") || argv.includes("-h")) {
-    return { help: true };
-  }
-  const flags = scanCliFlags(argv);
-  const getVal = (name, dflt) => (flags.has(name) ? flags.get(name) : dflt);
+  const getVal = (name, dflt) => {
+    const i = argv.indexOf(name);
+    if (i < 0) return dflt;
+    return argv[i + 1];
+  };
 
   const contract = getVal("--contract", "");
   if (!/^0x[0-9a-fA-F]{40}$/.test(String(contract))) {
@@ -246,12 +243,16 @@ export function decodeLog(l, ts = 0, from = null) {
   return e;
 }
 
-export function replayRegistryEvents(events, { nowSec = Math.floor(Date.now() / 1000), initialIssuer = null, initialEpoch = 1, onChainEpoch = null } = {}) {
+export function replayRegistryEvents(events, opts = {}) {
+  const { nowSec = Math.floor(Date.now() / 1000), initialIssuer = null, initialEpoch = 1, onChainEpoch = null } = opts ?? {};
   if (!Array.isArray(events)) {
     throw new Error("events must be an array");
   }
   if (typeof nowSec !== "number" || !Number.isFinite(nowSec) || nowSec < 0) {
     throw new Error("nowSec must be a non-negative finite number");
+  }
+  if (initialIssuer !== null && typeof initialIssuer !== "string") {
+    throw new Error("initialIssuer must be a string or null");
   }
   let issuer = initialIssuer ? initialIssuer.toLowerCase() : null;
   let issuerEpoch = Number.isInteger(initialEpoch) && initialEpoch >= 1 ? initialEpoch : 1;
@@ -290,6 +291,9 @@ export function replayRegistryEvents(events, { nowSec = Math.floor(Date.now() / 
   };
 
   for (const e of events) {
+    if (!e || typeof e !== "object") {
+      throw new Error("event entry must be an object");
+    }
     if (e.event in eventCounts) eventCounts[e.event]++;
 
     if (e.event === "OwnershipTransferred") {
@@ -522,7 +526,7 @@ export async function rpc(rpcUrl, method, params, opts = {}, fetchImpl = fetch) 
         signal: typeof AbortSignal?.timeout === "function" ? AbortSignal.timeout(timeoutMs) : undefined
       });
       if (!res.ok) {
-        const nonRetryable = res.status >= 400 && res.status < 500 && res.status !== 429;
+        const nonRetryable = res.status >= 400 && res.status < 500 && res.status !== 429 && res.status !== 408;
         const body = typeof res.text === "function" ? await res.text().catch(() => "") : "";
         throw Object.assign(
           new Error(`RPC HTTP ${res.status} for ${method}${body ? `: ${body.slice(0, 120)}` : ""}`),
@@ -593,7 +597,7 @@ export async function getLogsAdaptive(rpcUrl, contract, from, to, out, opts = {}
     if (out.length + logs.length > maxLogs) {
       throw Object.assign(new Error(`eth_getLogs exceeded maxLogs limit (${maxLogs})`), { nonRetryable: true });
     }
-    out.push(...logs);
+    for (const log of logs) out.push(log);
   } catch (e) {
     if (!isRangeLimitError(e) || to <= from) throw e;
     const mid = Math.floor((from + to) / 2);
@@ -602,11 +606,37 @@ export async function getLogsAdaptive(rpcUrl, contract, from, to, out, opts = {}
   }
 }
 
+const isAddress = v => /^0x[0-9a-fA-F]{40}$/.test(String(v ?? ""));
+
+const VALUE_FLAGS = new Set(["--contract", "--rpc", "--from-block", "--to-block", "--initial-issuer", "--now", "--out"]);
+
 export function parseArgs(argv = process.argv.slice(2), env = process.env) {
   if (argv.includes("--help") || argv.includes("-h")) return { help: true };
 
-  const flags = scanCliFlags(argv);
-  const take = (flag, dflt) => (flags.has(flag) ? flags.get(flag) : dflt);
+  for (let i = 0; i < argv.length; i++) {
+    const token = argv[i];
+    if (!token.startsWith("-")) {
+      throw new Error(`unexpected positional argument: ${token}`);
+    }
+    if (!VALUE_FLAGS.has(token)) {
+      throw new Error(`unknown option: ${token}`);
+    }
+    const val = argv[i + 1];
+    if (val === undefined || val.startsWith("--")) throw new Error(`${token} requires a value`);
+    i++;
+  }
+
+  const take = (flag, dflt) => {
+    const i = argv.indexOf(flag);
+    if (i < 0) return dflt;
+    return argv[i + 1];
+  };
+  const nonNegInt = (flag, raw) => {
+    if (!/^\d+$/.test(String(raw))) throw new Error(`${flag} must be a non-negative integer`);
+    const n = Number(raw);
+    if (!Number.isSafeInteger(n)) throw new Error(`${flag} exceeds safe integer range`);
+    return n;
+  };
 
   const contract = take("--contract", "");
   if (!isAddress(contract)) throw new Error("--contract <0x40-hex-address> is required for live RPC scan");
@@ -632,17 +662,17 @@ export function parseArgs(argv = process.argv.slice(2), env = process.env) {
     throw new Error("--out must be a non-empty file path");
   }
 
-  const fromBlock = parseNonNegInt(take("--from-block", "0"), "--from-block");
+  const fromBlock = nonNegInt("--from-block", take("--from-block", "0"));
   const toArg = take("--to-block", "latest");
   if (toArg !== "latest") {
-    const toBlockNum = parseNonNegInt(toArg, "--to-block");
+    const toBlockNum = nonNegInt("--to-block", toArg);
     if (fromBlock > toBlockNum) {
       throw new Error(`--from-block (${fromBlock}) must be <= --to-block (${toBlockNum})`);
     }
   }
 
   const nowRaw = take("--now", null);
-  const nowSec = nowRaw !== null ? parseNonNegInt(nowRaw, "--now") : null;
+  const nowSec = nowRaw !== null ? nonNegInt("--now", nowRaw) : null;
 
   return {
     help: false,

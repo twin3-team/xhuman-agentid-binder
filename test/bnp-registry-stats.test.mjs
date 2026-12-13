@@ -460,6 +460,7 @@ test("E2E CLI scans JSON-RPC, bisects wide log ranges, infers initialIssuer, and
     assert.equal(report.diagnostics.issuerKnown, true);
     assert.equal(report.state.issuer, ISSUER_1);
     assert.deepEqual(report.diagnostics.warnings, []);
+    assert.doesNotMatch(res1.stderr, /WARNING:/);
     assert.equal(report.counts.activeHuman, 1);
     assert.equal(report.counts.pendingAcceptableOffers, 1);
     assert.equal(report.records.length, 1);
@@ -478,6 +479,22 @@ test("E2E CLI scans JSON-RPC, bisects wide log ranges, infers initialIssuer, and
     assert.equal(stdoutReport.counts.expiredRecords, 1);
     assert.equal(stdoutReport.counts.pendingAcceptableOffers, 1);
 
+    // The terminal summary must flag diagnostics even when JSON is redirected.
+    assert.ok(stdoutReport.diagnostics.warnings.some(w => w.includes("Replayed issuer")));
+    const notice = `WARNING: ${stdoutReport.diagnostics.warnings.length} warnings. See diagnostics.warnings in the JSON report.`;
+    assert.ok(res2.stderr.split("\n").includes(notice));
+    const saved = await runCli([
+      "--contract", CONTRACT, "--rpc", rpcUrl, "--initial-issuer", ISSUER_2,
+      "--now", "5500", "--out", outFile
+    ]);
+    assert.equal(saved.stdout, "");
+    assert.ok(saved.stderr.split("\n").includes(notice));
+    assert.deepEqual(JSON.parse(readFileSync(outFile, "utf8")).diagnostics, stdoutReport.diagnostics);
+
+    const single = await runCli(["--contract", CONTRACT, "--rpc", rpcUrl, "--initial-issuer", ISSUER_2]);
+    assert.equal(JSON.parse(single.stdout).diagnostics.warnings.length, 1);
+    assert.match(single.stderr, /WARNING: 1 warning\. See diagnostics\.warnings/);
+
     // A node behind the requested end block must not look like a complete scan.
     assert.doesNotMatch(res1.stderr, /WARNING: Requested block/);
     assert.doesNotMatch(res2.stderr, /WARNING: Requested block/);
@@ -490,7 +507,7 @@ test("E2E CLI scans JSON-RPC, bisects wide log ranges, infers initialIssuer, and
     assert.equal(partial.diagnostics.warnings.length, 1);
     const [warning] = partial.diagnostics.warnings;
     assert.match(warning, /Requested block 30.*through block 25.*Retry/);
-    assert.ok(limited.stderr.split("\n").includes(`WARNING: ${warning}`));
+    assert.deepEqual(limited.stderr.split("\n").filter(line => line.startsWith("WARNING:")), [`WARNING: ${warning}`]);
 
     // 3) Historical snapshots immediately before and at registration.
     // The later Enterprise offer at block 20 must appear in neither report.

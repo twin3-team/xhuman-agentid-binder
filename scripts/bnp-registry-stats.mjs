@@ -57,9 +57,11 @@ const requireTopic = (l, idx, eventName) => {
   return t;
 };
 
+const hasAddressPadding = word => /^0x0{24}/.test(word);
+
 const requireAddressTopic = (l, idx, eventName) => {
   const t = requireTopic(l, idx, eventName);
-  if (!/^0x0{24}[0-9a-fA-F]{40}$/.test(t)) {
+  if (!hasAddressPadding(t)) {
     throw new Error(`${eventName} log invalid address padding in topic[${idx}]`);
   }
   return addr(t);
@@ -647,6 +649,14 @@ const requireWordResult = (res, label, contract) => {
   return res;
 };
 
+const requireAddressResult = (res, label, contract) => {
+  const value = requireWordResult(res, label, contract);
+  if (!hasAddressPadding(value)) {
+    throw new Error(`eth_call ${label} returned invalid address padding`);
+  }
+  return addr(value);
+};
+
 const requireBlock = (block, blockTag) => {
   if (!block || typeof block !== "object" || block.timestamp == null) {
     throw new Error(`eth_getBlockByNumber(${blockTag}) returned null or missing timestamp`);
@@ -675,8 +685,8 @@ async function main() {
 
   const call = (sel, blockTag = hex(toBlock)) => rpc(opts.rpcUrl, "eth_call", [{ to: opts.contract, data: sel }, blockTag]);
   const [onChainOwner, onChainIssuer, onChainEpoch] = await Promise.all([
-    call(SEL.owner).then(r => addr(requireWordResult(r, "owner()", opts.contract))),
-    call(SEL.issuer).then(r => addr(requireWordResult(r, "issuer()", opts.contract))),
+    call(SEL.owner).then(r => requireAddressResult(r, "owner()", opts.contract)),
+    call(SEL.issuer).then(r => requireAddressResult(r, "issuer()", opts.contract)),
     call(SEL.issuerEpoch).then(r => num(requireWordResult(r, "issuerEpoch()", opts.contract)))
   ]);
 

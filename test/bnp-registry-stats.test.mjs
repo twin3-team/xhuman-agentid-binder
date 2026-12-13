@@ -983,3 +983,32 @@ test("E2E CLI caches block timestamps, reuses toBlock & log.blockTimestamp, and 
     server.close();
   }
 });
+
+test("CLI rejects non-zero address padding before publishing a registry snapshot", async () => {
+  for (const field of ["owner", "issuer"]) {
+    let logRequests = 0;
+    await withMockRpc((req, res) => {
+      let result;
+      if (req.method === "eth_chainId") result = "0x38";
+      if (req.method === "eth_blockNumber") result = "0x5";
+      if (req.method === "eth_getBlockByNumber") result = { timestamp: "0x64" };
+      if (req.method === "eth_call") {
+        const selector = req.params[0].data;
+        result = selector === SEL.issuerEpoch ? dataWords(1) : addrTopic(ISSUER_1);
+        if (selector === SEL[field]) result = "0x" + "0".repeat(23) + "1" + ISSUER_1.slice(2);
+      }
+      if (req.method === "eth_getLogs") {
+        logRequests++;
+        result = [];
+      }
+      res.end(JSON.stringify({ jsonrpc: "2.0", id: req.id, result }));
+    }, async url => {
+      await assert.rejects(
+        execFileAsync(process.execPath, [SCRIPT_PATH, "--contract", ISSUER_1, "--rpc", url]),
+        err => err.code === 1 && err.stdout === "" &&
+          err.stderr.includes(`eth_call ${field}() returned invalid address padding`)
+      );
+      assert.equal(logRequests, 0);
+    });
+  }
+});

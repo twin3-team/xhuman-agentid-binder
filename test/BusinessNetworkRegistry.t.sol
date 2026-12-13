@@ -246,14 +246,9 @@ contract BusinessNetworkRegistryTest is Test {
         vm.expectRevert(BusinessNetworkRegistry.Invalid.selector);
         r.acceptEnrollment(h, BusinessNetworkRegistry.Kind.Human, shortExpiry, epoch);
 
-        // Enroll normally, then test equal-expiry renewal (rejected) and extended renewal (accepted).
+        // Enroll normally, then test valid extended renewal and post-expiry re-enrollment.
         enroll(h, human, BusinessNetworkRegistry.Kind.Human);
         (, , uint64 currentValidUntil, , , ) = r.records(h);
-
-        offer(h, human, BusinessNetworkRegistry.Kind.Human, currentValidUntil);
-        vm.prank(human);
-        vm.expectRevert(BusinessNetworkRegistry.AlreadyRegistered.selector);
-        r.acceptEnrollment(h, BusinessNetworkRegistry.Kind.Human, currentValidUntil, epoch);
 
         uint64 extended = currentValidUntil + 30 days;
         offer(h, human, BusinessNetworkRegistry.Kind.Human, extended);

@@ -54,8 +54,10 @@ contract BusinessNetworkRegistry is Ownable2Step {
         Record memory prior = records[id];
         // IDs cannot change their original controller or type in this minimal reference.
         // Recovery/rotation is a separate audited milestone. Controller revocation is final.
+        // Live, unsuspended records can only be offered a strict extension, matching acceptEnrollment.
         if (prior.revoked || (prior.controller != address(0) &&
-            (prior.controller != controller || prior.kind != kind))) revert AlreadyRegistered();
+            (prior.controller != controller || prior.kind != kind ||
+             (!prior.suspended && prior.validUntil >= validUntil)))) revert AlreadyRegistered();
         // Issuer may offer renewal or reinstatement after suspension; it never changes an
         // existing record without controller acceptance of the exact offered terms.
         offers[id] = Offer(controller, kind, validUntil, issuerEpoch);

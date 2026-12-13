@@ -12,7 +12,7 @@ IXHumanAgentBinder(binder).isVerifiedHuman(agentWallet); // true = Agent ID hold
 
 **Live product:** <https://xhuman.id/agent-binder> · **Contract:** [`0x041EE457…7fb0`](https://bscscan.com/address/0x041EE45770F954419cd1040598ebb64A0a777fb0#code) (BNB Chain, verified) · **License:** MIT
 
-Contents: [Product overview](#product-overview) · [System architecture](#system-architecture) · [Binance Agent ID integration](#binance-agent-id-integration) · [Verified smart contract](#verified-smart-contract) · [Contract addresses](#contracts-bnb-chain-mainnet-chain-56) · [Deployment transaction](#deployment-transaction) · [Security model](#security-model) · [Owner & signer permissions](#owner--privileged-roles) · [Revocation mechanism](#revocation-mechanism) · [Test results](#test-results) · [API / JSON schema](#api--json-schema) · [Third-party agent example](#third-party-agent-integration-example) · [Live product](#live-product) · [Known limitations](#known-limitations) · [License](#license)
+Contents: [Product overview](#product-overview) · [System architecture](#system-architecture) · [Binance Agent ID integration](#binance-agent-id-integration) · [Verified smart contract](#verified-smart-contract) · [Contract addresses](#contracts-bnb-chain-mainnet-chain-56) · [Deployment transaction](#deployment-transaction) · [Security model](#security-model) · [Owner & signer permissions](#owner--privileged-roles) · [Revocation mechanism](#revocation-mechanism) · [Test results](#test-results) · [API / JSON schema](#api--json-schema) · [Third-party agent example](#third-party-agent-integration-example) · [Live product](#live-product) · [Draft reference: BusinessNetworkRegistry](#draft-reference-businessnetworkregistry) · [Known limitations](#known-limitations) · [License](#license)
 
 ## Product overview
 
@@ -45,7 +45,7 @@ SBT holder changed since binding.
  any web client  ── https://xhuman.id/agent/<name>.ai[.json] ─────► public "verified human" card (derived from the chain)
 ```
 
-* **On-chain:** `XHumanAgentBinder` (this repo, `src/`). Holds no funds, no upgrade path, immutable registry/SBT addresses.
+* **On-chain:** `XHumanAgentBinder` (`src/XHumanAgentBinder.sol`). Holds no funds, no upgrade path, immutable registry/SBT addresses. (Note: `src/BusinessNetworkRegistry.sol` in this repo is a separate, undeployed draft reference contract; see [Draft reference: BusinessNetworkRegistry](#draft-reference-businessnetworkregistry).)
 * **Off-chain (xHuman.ID):** signs the consent attestation after the human logs in; serves the web page `/agent-binder` and the public card + JSON twin. The card is a read-only projection of chain state; consumers that need current authorization must read the contract.
 * **Consumers:** any contract or agent calls the views directly; see the [third-party example](#third-party-agent-integration-example).
 
@@ -236,6 +236,38 @@ cd examples/third-party-agent && npm test && node src/cli.mjs verify twin3.ai   
 ## Live product
 
 <https://xhuman.id/agent-binder> — the Binance Agent ID × xHuman ID page: log in to xHuman → connect the wallet that holds the Agent ID → bind (the Agent ID wallet sends the transaction) → unbind. Each bound agent gets a public card at `https://xhuman.id/agent/<name>.ai`.
+
+## Draft reference: BusinessNetworkRegistry
+
+> **Status: Undeployed Draft Reference (`src/BusinessNetworkRegistry.sol`)** — Separate from the live `XHumanAgentBinder` v1.1 contract above. Not deployed, not audited, and not included in `script/Deploy.s.sol`; do not deploy as-is.
+
+`BusinessNetworkRegistry` is a minimal, non-upgradeable (`Ownable2Step`, `renounceOwnership()` disabled) opt-in registry reference for `Human` / `Enterprise` memberships identified by an opaque, randomly allocated `bytes32 id` (no PII, no token/payment logic).
+
+### Key differences from `XHumanAgentBinder`
+
+* **Constructor argument order:** `BusinessNetworkRegistry(address initialOwner, address initialIssuer)` takes `owner` first (unlike `XHumanAgentBinder`, where `owner` is last).
+* **Issuer rotation (`setIssuer`) semantics:** Advancing `issuerEpoch` invalidates **only unaccepted offers**. Already-accepted records remain active until `validUntil`, controller `revoke`, or new-issuer `suspend` (unlike `XHumanAgentBinder.setSigner`, which voids all existing bindings at once).
+* **TOCTOU-bound acceptance:** Controllers must pass the exact terms they inspected: `acceptEnrollment(bytes32 id, Kind expectedKind, uint64 expectedValidUntil, uint64 expectedEpoch)`. If the issuer replaced the offer or rotated `issuerEpoch`, acceptance reverts.
+* **Suspension vs. final revocation:**
+  * `suspend(bytes32 id)` (issuer-only): non-final deactivation of an active record; also clears any pending offer for `id`. Reinstatement requires a fresh `offerEnrollment` and controller `acceptEnrollment`.
+  * `revoke(bytes32 id)` (controller-only): **final** revocation; clears any pending offer and permanently prevents re-offering that `id`.
+
+### Reference interface
+
+| Function | Caller | Purpose |
+|---|---|---|
+| `setIssuer(address next)` | `owner` | Rotates `issuer`, increments `issuerEpoch`, invalidates unaccepted offers |
+| `offerEnrollment(bytes32 id, address controller, Kind kind, uint64 validUntil)` | `issuer` | Creates/overwrites an offer (`validUntil` must be `> block.timestamp` and `<= block.timestamp + 365 days`) |
+| `acceptEnrollment(bytes32 id, Kind expectedKind, uint64 expectedValidUntil, uint64 expectedEpoch)` | `controller` | Accepts exact inspected offer; active unsuspended records can only extend `validUntil` |
+| `isActive(bytes32 id) → bool` | any (`view`) | `true` iff registered, not `revoked`, not `suspended`, and `validUntil > block.timestamp` |
+| `suspend(bytes32 id)` | `issuer` | Non-final suspension of a non-revoked, non-suspended record |
+| `revoke(bytes32 id)` | `controller` | Final, irreversible revocation |
+
+### Reference limitations (pre-release blockers)
+
+* Missing production-grade identity/issuer proof integration, privacy assessment, controller recovery/rotation, testnet audit, and authorized chain selection.
+* First-accepted `(controller, kind)` binding for an `id` is permanent in this minimal reference; `offerEnrollment` / `acceptEnrollment` revert with `AlreadyRegistered()` if a different controller or kind is used.
+* Not yet aligned with full BNP RFC v0.1 items (no `protocolVersion` field/getter, non-idempotent re-acceptance while active with same/shorter `validUntil`, no `cancelOffer`).
 
 ## Known limitations
 

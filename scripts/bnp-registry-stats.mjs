@@ -42,7 +42,7 @@ const word = (dataHex, idx) => {
   const body = String(dataHex ?? "0x").replace(/^0x/, "");
   const chunk = body.slice(idx * 64, idx * 64 + 64);
   if (chunk.length !== 64 || !/^[0-9a-fA-F]{64}$/.test(chunk)) {
-    throw new Error(`invalid log data at word ${idx}`);
+    throw new Error(`invalid or short log data at word ${idx}`);
   }
   return chunk;
 };
@@ -57,7 +57,36 @@ const requireTopic = (l, idx, eventName) => {
   return t;
 };
 
+const requireAddressTopic = (l, idx, eventName) => {
+  const t = requireTopic(l, idx, eventName);
+  if (!/^0x0{24}[0-9a-fA-F]{40}$/.test(t)) {
+    throw new Error(`${eventName} log invalid address padding in topic[${idx}]`);
+  }
+  return addr(t);
+};
+
 export function sanitizeRpcUrl(rawUrl) {
+  const raw = String(rawUrl ?? "");
+  try {
+    const u = new URL(raw);
+    const hadAuth = u.username !== "" || u.password !== "";
+    u.username = "";
+    u.password = "";
+    u.hash = "";
+    const redactedPath = u.pathname.replace(/\/(v2|v3|apikey|api-key)\/[^/]+/gi, "/$1/***");
+    const hostPart = hadAuth ? `***@${u.host}` : u.host;
+    const pathPart = redactedPath === "/" && !raw.split(/[?#]/)[0].endsWith("/") ? "" : redactedPath;
+    const queryKeys = [...u.searchParams.keys()];
+    const queryPart = queryKeys.length > 0
+      ? "?" + queryKeys.map(k => `${encodeURIComponent(k)}=***`).join("&")
+      : "";
+    return `${u.protocol}//${hostPart}${pathPart}${queryPart}`;
+  } catch {
+    return raw.replace(/\/\/[^/@]*@/, "//***@").replace(/[?#].*$/, "");
+  }
+}
+
+function validateHttpUrl(rawUrl) {
   if (typeof rawUrl !== "string" || rawUrl.trim() === "") {
     throw new Error("RPC URL must be a non-empty http(s) URL");
   }
@@ -70,8 +99,6 @@ export function sanitizeRpcUrl(rawUrl) {
   if (u.protocol !== "http:" && u.protocol !== "https:") {
     throw new Error(`unsupported RPC URL protocol: ${u.protocol}`);
   }
-  const hasPath = u.pathname && u.pathname !== "/";
-  return `${u.protocol}//${u.host}${hasPath ? "/***" : ""}`;
 }
 
 function parseNonNegInt(raw, flagName) {
@@ -122,7 +149,7 @@ export function parseCliArgs(argv = process.argv.slice(2), env = process.env) {
   const initialIssuer = initialIssuerRaw ? initialIssuerRaw.toLowerCase() : null;
 
   const rpcUrl = getVal("--rpc", env.RPC_URL || "https://bsc-rpc.publicnode.com");
-  sanitizeRpcUrl(rpcUrl);
+  validateHttpUrl(rpcUrl);
 
   const out = getVal("--out", "");
   if (out !== "" && out.trim() === "") {
@@ -146,7 +173,7 @@ export function parseCliArgs(argv = process.argv.slice(2), env = process.env) {
 }
 
 export function decodeLog(l, ts = 0, from = null) {
-  if (!l || typeof l !== "object") throw new Error("log entry must be an object");
+  if (!l || typeof l !== "object") throw new Error("log must be an object");
   if (!Number.isFinite(ts) || ts < 0) throw new Error("timestamp must be a non-negative finite number");
   const topic0 = String(l.topics?.[0] ?? "").toLowerCase();
   const name = NAME_BY_TOPIC[topic0] ?? "Unknown";
@@ -161,12 +188,12 @@ export function decodeLog(l, ts = 0, from = null) {
   };
 
   if (name === "IssuerChanged") {
-    e.issuer = addr(requireTopic(l, 1, name));
+    e.issuer = requireAddressTopic(l, 1, name);
     e.epoch = uintWord(l.data, 0);
   } else if (name === "EnrollmentOffered" || name === "Registered") {
     const kindCode = uintWord(l.data, 0);
     e.id = requireTopic(l, 1, name).toLowerCase();
-    e.controller = addr(requireTopic(l, 2, name));
+    e.controller = requireAddressTopic(l, 2, name);
     e.kindCode = kindCode;
     e.kind = KIND[kindCode] ?? `Unknown(${kindCode})`;
     e.validUntil = uintWord(l.data, 1);
@@ -174,8 +201,8 @@ export function decodeLog(l, ts = 0, from = null) {
   } else if (name === "Revoked" || name === "Suspended") {
     e.id = requireTopic(l, 1, name).toLowerCase();
   } else if (name === "OwnershipTransferred" || name === "OwnershipTransferStarted") {
-    e.previousOwner = addr(requireTopic(l, 1, name));
-    e.newOwner = addr(requireTopic(l, 2, name));
+    e.previousOwner = requireAddressTopic(l, 1, name);
+    e.newOwner = requireAddressTopic(l, 2, name);
   } else {
     e.topic0 = topic0 || null;
   }
@@ -386,6 +413,8 @@ export function replayRegistryEvents(events, { nowSec = Math.floor(Date.now() / 
 }
 
 let rpcId = 0;
+const RPC_TIMEOUT_MS = 15_000;
+
 export async function rpc(rpcUrl, method, params, tries = 4, fetchImpl = fetch) {
   for (let a = 0; ; a++) {
     try {
@@ -393,17 +422,27 @@ export async function rpc(rpcUrl, method, params, tries = 4, fetchImpl = fetch) 
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ jsonrpc: "2.0", id: ++rpcId, method, params }),
-        signal: typeof AbortSignal?.timeout === "function" ? AbortSignal.timeout(15_000) : undefined
+        signal: typeof AbortSignal?.timeout === "function" ? AbortSignal.timeout(RPC_TIMEOUT_MS) : undefined
       });
       if (!res.ok) {
-        const body = await res.text().catch(() => "");
-        throw new Error(`RPC ${method} HTTP ${res.status}${body ? `: ${body.slice(0, 120)}` : ""}`);
+        const noRetry = res.status >= 400 && res.status < 500 && res.status !== 429;
+        const body = typeof res.text === "function" ? await res.text().catch(() => "") : "";
+        throw Object.assign(
+          new Error(`RPC ${method} HTTP ${res.status}${body ? `: ${body.slice(0, 120)}` : ""}`),
+          { noRetry }
+        );
       }
       const j = await res.json();
+      if (!j || typeof j !== "object") throw new Error(`RPC ${method} invalid JSON-RPC response`);
       if (j.error) throw Object.assign(new Error(`RPC ${method} error (${j.error.code ?? "?"}): ${j.error.message}`), { rpcError: j.error });
       return j.result;
     } catch (e) {
-      if (e.rpcError || a >= tries - 1) throw e;
+      if (e.rpcError || e.noRetry || a >= tries - 1) {
+        if (typeof e?.message === "string" && rpcUrl && e.message.includes(rpcUrl)) {
+          e.message = e.message.split(rpcUrl).join(sanitizeRpcUrl(rpcUrl));
+        }
+        throw e;
+      }
       await new Promise(r => setTimeout(r, 400 * 2 ** a));
     }
   }
@@ -422,19 +461,34 @@ async function getLogsAdaptive(rpcUrl, contract, from, to, out) {
 
 const isAddress = v => /^0x[0-9a-fA-F]{40}$/.test(String(v ?? ""));
 
+const VALUE_FLAGS = new Set(["--contract", "--rpc", "--from-block", "--to-block", "--initial-issuer", "--now", "--out"]);
+
 export function parseArgs(argv = process.argv.slice(2), env = process.env) {
   if (argv.includes("--help") || argv.includes("-h")) return { help: true };
+
+  for (let i = 0; i < argv.length; i++) {
+    const token = argv[i];
+    if (!token.startsWith("-")) {
+      throw new Error(`unexpected positional argument: ${token}`);
+    }
+    if (!VALUE_FLAGS.has(token)) {
+      throw new Error(`unknown option: ${token}`);
+    }
+    const val = argv[i + 1];
+    if (val === undefined || val.startsWith("--")) throw new Error(`${token} requires a value`);
+    i++;
+  }
 
   const take = (flag, dflt) => {
     const i = argv.indexOf(flag);
     if (i < 0) return dflt;
-    const val = argv[i + 1];
-    if (val === undefined || val.startsWith("--")) throw new Error(`${flag} requires a value`);
-    return val;
+    return argv[i + 1];
   };
   const nonNegInt = (flag, raw) => {
     if (!/^\d+$/.test(String(raw))) throw new Error(`${flag} must be a non-negative integer`);
-    return Number(raw);
+    const n = Number(raw);
+    if (!Number.isSafeInteger(n)) throw new Error(`${flag} exceeds safe integer range`);
+    return n;
   };
 
   const contract = take("--contract", "");
@@ -443,6 +497,22 @@ export function parseArgs(argv = process.argv.slice(2), env = process.env) {
   const initialIssuerRaw = take("--initial-issuer", null);
   if (initialIssuerRaw !== null && !isAddress(initialIssuerRaw)) {
     throw new Error("--initial-issuer must be a 0x40-hex address");
+  }
+
+  const rpcUrl = take("--rpc", env.RPC_URL || "https://bsc-rpc.publicnode.com");
+  let parsedRpc;
+  try {
+    parsedRpc = new URL(rpcUrl);
+  } catch {
+    throw new Error("--rpc must be a valid http(s) URL");
+  }
+  if (parsedRpc.protocol !== "http:" && parsedRpc.protocol !== "https:") {
+    throw new Error("--rpc must use http: or https: protocol");
+  }
+
+  const out = take("--out", null);
+  if (out !== null && out.trim() === "") {
+    throw new Error("--out must be a non-empty file path");
   }
 
   const fromBlock = nonNegInt("--from-block", take("--from-block", "0"));
@@ -460,8 +530,8 @@ export function parseArgs(argv = process.argv.slice(2), env = process.env) {
   return {
     help: false,
     contract: contract.toLowerCase(),
-    rpcUrl: take("--rpc", env.RPC_URL || "https://bsc-rpc.publicnode.com"),
-    out: take("--out", ""),
+    rpcUrl,
+    out: out ?? "",
     fromBlock,
     toArg,
     initialIssuer: initialIssuerRaw ? initialIssuerRaw.toLowerCase() : null,
@@ -508,7 +578,7 @@ export function buildStatsReport({
   return {
     schema: "bnp-registry-stats/v1",
     generatedAt,
-    rpc: rpcUrl.replace(/\/\/[^/@]*@/, "//***@"),
+    rpc: sanitizeRpcUrl(rpcUrl),
     chainId,
     contract: contract.toLowerCase(),
     scannedBlocks: { from: fromBlock, to: toBlock },
@@ -531,8 +601,8 @@ async function main() {
     throw new Error(`--from-block (${opts.fromBlock}) exceeds target block (${toBlock})`);
   }
   const latestBlock = await rpc(opts.rpcUrl, "eth_getBlockByNumber", [hex(toBlock), false]);
-  if (!latestBlock || latestBlock.timestamp == null) {
-    throw new Error(`Target block ${toBlock} (${hex(toBlock)}) not found via eth_getBlockByNumber`);
+  if (!latestBlock || !latestBlock.timestamp) {
+    throw new Error(`target block ${toBlock} not found`);
   }
   const nowSec = opts.nowSec ?? num(latestBlock.timestamp);
 
@@ -554,9 +624,7 @@ async function main() {
     const bn = num(l.blockNumber);
     if (!(bn in blockTime)) {
       const blk = await rpc(opts.rpcUrl, "eth_getBlockByNumber", [l.blockNumber, false]);
-      if (!blk || blk.timestamp == null) {
-        throw new Error(`Block ${bn} (${l.blockNumber}) not found via eth_getBlockByNumber`);
-      }
+      if (!blk || !blk.timestamp) throw new Error(`block ${bn} not found`);
       blockTime[bn] = num(blk.timestamp);
     }
   }
@@ -578,12 +646,10 @@ async function main() {
   else console.log(text);
 
   console.error(
-    `blocks=${opts.fromBlock}..${toBlock} active=${result.counts.activeRecords} (human=${result.counts.activeHuman}, enterprise=${result.counts.activeEnterprise}) ` +
+    `active=${result.counts.activeRecords} (human=${result.counts.activeHuman}, enterprise=${result.counts.activeEnterprise}) ` +
     `expired=${result.counts.expiredRecords} suspended=${result.counts.suspendedRecords} revoked=${result.counts.revokedRecords} ` +
-    `pendingOffers=${result.counts.pendingAcceptableOffers} silentInvalid=${result.counts.silentlyInvalidatedOffersTotal} epoch=${onChainEpoch} ` +
-    `warnings=${result.diagnostics.warnings.length}`
+    `pendingOffers=${result.counts.pendingAcceptableOffers} silentInvalid=${result.counts.silentlyInvalidatedOffersTotal} epoch=${onChainEpoch}`
   );
-  for (const w of result.diagnostics.warnings) console.error(`WARN: ${w}`);
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

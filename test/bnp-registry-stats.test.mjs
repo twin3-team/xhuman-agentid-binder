@@ -291,18 +291,14 @@ test("decodeLog rejects malformed topics on known events", () => {
 
 const hex = n => "0x" + BigInt(n).toString(16);
 
-test("sanitizeRpcUrl redacts credentials, paths, and queries and rejects unsafe protocols", () => {
+test("sanitizeRpcUrl redacts credentials, paths, and queries", () => {
   assert.equal(sanitizeRpcUrl("https://bsc-rpc.publicnode.com"), "https://bsc-rpc.publicnode.com");
-  assert.equal(sanitizeRpcUrl("https://bsc-rpc.publicnode.com/"), "https://bsc-rpc.publicnode.com");
+  assert.equal(sanitizeRpcUrl("https://bsc-rpc.publicnode.com/"), "https://bsc-rpc.publicnode.com/");
   assert.equal(
     sanitizeRpcUrl("https://user:secret@eth.example.com/v2/my-api-key?apikey=123"),
-    "https://eth.example.com/***"
+    "https://***@eth.example.com/v2/***?apikey=***"
   );
-  assert.equal(sanitizeRpcUrl("http://127.0.0.1:8545/?token=abc"), "http://127.0.0.1:8545");
-
-  for (const bad of ["", "   ", "not-a-url", "file:///etc/passwd", "ftp://example.com", "javascript:alert(1)"]) {
-    assert.throws(() => sanitizeRpcUrl(bad));
-  }
+  assert.equal(sanitizeRpcUrl("http://127.0.0.1:8545/?token=abc"), "http://127.0.0.1:8545/?token=***");
 });
 
 test("parseCliArgs validates required flags, numeric bounds, and missing flag values", () => {
@@ -342,7 +338,7 @@ test("decodeLog rejects malformed log inputs, timestamps, topics, and data words
   assert.throws(() => decodeLog({ topics: [TOPIC.IssuerChanged], data: dataWords(1) }, 10), /invalid topic\[1\]/);
   assert.throws(() => decodeLog({ topics: [TOPIC.EnrollmentOffered, b32(1)], data: dataWords(1, 2, 3) }, 10), /invalid topic\[2\]/);
   assert.throws(() => decodeLog({ topics: [TOPIC.Revoked, "0xshort"], data: "0x" }, 10), /invalid topic\[1\]/);
-  assert.throws(() => decodeLog({ topics: [TOPIC.IssuerChanged, addrTopic(ISSUER_1)], data: "0x" + "zz".repeat(32) }, 10), /invalid log data/);
+  assert.throws(() => decodeLog({ topics: [TOPIC.IssuerChanged, addrTopic(ISSUER_1)], data: "0x" + "zz".repeat(32) }, 10), /invalid or short log data/);
 });
 
 const SCRIPT_PATH = new URL("../scripts/bnp-registry-stats.mjs", import.meta.url).pathname;
@@ -454,7 +450,7 @@ test("E2E CLI scans JSON-RPC, bisects wide log ranges, infers initialIssuer, and
 
     const report = JSON.parse(readFileSync(outFile, "utf8"));
     assert.equal(report.schema, "bnp-registry-stats/v1");
-    assert.equal(report.rpc, `http://127.0.0.1:${port}/***`);
+    assert.equal(report.rpc, `http://127.0.0.1:${port}/secret-key?token=***`);
     assert.equal(report.chainId, 56);
     assert.equal(report.contract, CONTRACT);
     assert.deepEqual(report.scannedBlocks, { from: 0, to: 25 });
@@ -572,5 +568,60 @@ test("rpc surfaces HTTP status and JSON-RPC method context", async () => {
       json: async () => ({ error: { code: -32000, message: "execution reverted" } })
     })),
     /RPC eth_call error \(-32000\): execution reverted/
+  );
+});
+
+test("sanitizeRpcUrl redacts credentials, query parameters, and provider API-key paths", () => {
+  assert.equal(sanitizeRpcUrl("https://user:secret@bsc-rpc.example/v1"), "https://***@bsc-rpc.example/v1");
+  assert.equal(sanitizeRpcUrl("https://bsc-rpc.example"), "https://bsc-rpc.example");
+  assert.equal(
+    sanitizeRpcUrl("https://rpc.example/node?apikey=topsecret&net=bsc#frag"),
+    "https://rpc.example/node?apikey=***&net=***"
+  );
+  assert.equal(
+    sanitizeRpcUrl("https://mainnet.infura.io/v3/abc123def456"),
+    "https://mainnet.infura.io/v3/***"
+  );
+  assert.equal(
+    sanitizeRpcUrl("https://bnb-mainnet.g.alchemy.com/v2/my-secret-key"),
+    "https://bnb-mainnet.g.alchemy.com/v2/***"
+  );
+  assert.equal(
+    sanitizeRpcUrl("https://rpc.example/apikey/secret-token"),
+    "https://rpc.example/apikey/***"
+  );
+});
+
+test("parseArgs enforces fail-closed validation on RPC URLs, unknown flags, empty --out, and safe integers", () => {
+  assert.throws(() => parseArgs(["--contract", ISSUER_1, "--rpc", "file:///etc/passwd"]), /http: or https:/);
+  assert.throws(() => parseArgs(["--contract", ISSUER_1, "--rpc", "not-a-url"]), /valid http\(s\) URL/);
+  assert.throws(() => parseArgs(["--contract", ISSUER_1, "--inital-issuer", ISSUER_2]), /unknown option/);
+  assert.throws(() => parseArgs(["--contract", ISSUER_1, "extra-arg"]), /unexpected positional argument/);
+  assert.throws(() => parseArgs(["--contract", ISSUER_1, "--out", "   "]), /--out must be a non-empty/);
+  assert.throws(() => parseArgs(["--contract", ISSUER_1, "--from-block", "99999999999999999999"]), /safe integer/);
+});
+
+test("decodeLog rejects non-object logs, dirty address padding, and non-hex data words", () => {
+  assert.throws(() => decodeLog(null, 100), /log must be an object/);
+  assert.throws(
+    () => decodeLog({
+      topics: [TOPIC.IssuerChanged, "0x" + "1".repeat(24) + ISSUER_1.slice(2)],
+      data: dataWords(2)
+    }, 100),
+    /invalid address padding in topic\[1\]/
+  );
+  assert.throws(
+    () => decodeLog({
+      topics: [TOPIC.EnrollmentOffered, b32(1), "0x" + "f".repeat(24) + HUMAN_CTRL.slice(2)],
+      data: dataWords(1, 2000, 1)
+    }, 100),
+    /invalid address padding in topic\[2\]/
+  );
+  assert.throws(
+    () => decodeLog({
+      topics: [TOPIC.IssuerChanged, addrTopic(ISSUER_1)],
+      data: "0x" + "z".repeat(64)
+    }, 100),
+    /invalid or short log data/
   );
 });

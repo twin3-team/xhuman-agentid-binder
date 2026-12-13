@@ -1852,3 +1852,81 @@ test("replayRegistryEvents handles expired-record renewal, pendingOwner overwrit
   assert.equal(res.records.find(r => r.id === idSuspRevWithOffer)?.status, "revoked");
   assert.equal(res.records.find(r => r.id === idSuspRevWithOffer)?.suspended, false);
 });
+
+test("security boundaries: replayRegistryEvents, buildStatsReport, CLI parsers, and rpc enforce fail-closed validation and redact error.url", async () => {
+  // 1) replayRegistryEvents rejects missing/invalid validUntil and epoch on EnrollmentOffered / Registered (no fail-open active/acceptable)
+  for (const evName of ["EnrollmentOffered", "Registered"]) {
+    assert.throws(
+      () => replayRegistryEvents([{ event: evName, id: b32(201), epoch: 1 }], { nowSec: 100 }),
+      new RegExp(`${evName} event validUntil must be a safe integer >= 0`)
+    );
+    assert.throws(
+      () => replayRegistryEvents([{ event: evName, id: b32(201), validUntil: -1, epoch: 1 }], { nowSec: 100 }),
+      new RegExp(`${evName} event validUntil must be a safe integer >= 0`)
+    );
+    assert.throws(
+      () => replayRegistryEvents([{ event: evName, id: b32(201), validUntil: 1000, epoch: 0 }], { nowSec: 100 }),
+      new RegExp(`${evName} event epoch must be a safe integer >= 1`)
+    );
+    assert.throws(
+      () => replayRegistryEvents([{ event: evName, id: b32(201), validUntil: 1000, epoch: "1" }], { nowSec: 100 }),
+      new RegExp(`${evName} event epoch must be a safe integer >= 1`)
+    );
+  }
+
+  // 2) buildStatsReport validates all required report parameters fail-closed
+  const baseReport = {
+    rpcUrl: "https://rpc.example",
+    chainId: 56,
+    contract: CONTRACT,
+    fromBlock: 0,
+    toBlock: 10,
+    onChainSnapshot: { owner: OWNER, issuer: ISSUER_1, issuerEpoch: 1 },
+    events: [],
+    nowSec: 100
+  };
+  assert.throws(() => buildStatsReport(null), /params must be an object/);
+  assert.throws(() => buildStatsReport([]), /params must be an object/);
+  assert.throws(() => buildStatsReport({ ...baseReport, chainId: -1 }), /chainId must be a non-negative safe integer/);
+  assert.throws(() => buildStatsReport({ ...baseReport, contract: "0x1234" }), /contract must be a 0x40-hex address/);
+  assert.throws(() => buildStatsReport({ ...baseReport, fromBlock: -1 }), /fromBlock must be a non-negative safe integer/);
+  assert.throws(() => buildStatsReport({ ...baseReport, fromBlock: 10, toBlock: 5 }), /toBlock must be a safe integer >= fromBlock/);
+  assert.throws(() => buildStatsReport({ ...baseReport, initialIssuer: "bad" }), /initialIssuer must be a 0x40-hex address or null/);
+  assert.throws(() => buildStatsReport({ ...baseReport, generatedAt: "  " }), /generatedAt must be a non-empty string/);
+
+  // 3) parseCliArgs and parseArgs reject non-array argv and handle null env
+  assert.throws(() => parseCliArgs("not-array"), /argv must be an array/);
+  assert.throws(() => parseArgs("not-array"), /argv must be an array/);
+  assert.equal(parseCliArgs(["--contract", CONTRACT], null).contract, CONTRACT.toLowerCase());
+  assert.equal(parseArgs(["--contract", CONTRACT], undefined).contract, CONTRACT.toLowerCase());
+
+  // 4) rpc validates retry/timeout options and redacts secrets in err.url
+  await assert.rejects(
+    () => rpc("https://rpc.example", "eth_chainId", [], { tries: Number.NaN }, async () => ({ ok: true })),
+    /rpc tries must be a positive safe integer/
+  );
+  await assert.rejects(
+    () => rpc("https://rpc.example", "eth_chainId", [], { tries: 0 }, async () => ({ ok: true })),
+    /rpc tries must be a positive safe integer/
+  );
+  await assert.rejects(
+    () => rpc("https://rpc.example", "eth_chainId", [], { timeoutMs: 0 }, async () => ({ ok: true })),
+    /rpc timeoutMs must be a positive finite number/
+  );
+  await assert.rejects(
+    () => rpc("https://rpc.example", "eth_chainId", [], { backoffMs: -1 }, async () => ({ ok: true })),
+    /rpc backoffMs must be a non-negative finite number/
+  );
+
+  const secretUrl = "https://user:topsecret@rpc.example.com/v2/mysecretkey?api_key=secret123";
+  await assert.rejects(
+    () => rpc(secretUrl, "eth_chainId", [], { tries: 1 }, async () => {
+      throw Object.assign(new Error("network failure"), { url: secretUrl });
+    }),
+    err => {
+      assert.doesNotMatch(err.url ?? "", /topsecret|mysecretkey|secret123/);
+      assert.match(err.url ?? "", /^https:\/\/\*\*\*@rpc\.example\.com\/v2\/\*\*\*\?api_key=\*\*\*$/);
+      return true;
+    }
+  );
+});

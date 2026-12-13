@@ -2,7 +2,7 @@
 // Read-only observability & event-replay tool for BusinessNetworkRegistry (BNP EVM reference).
 // Zero dependencies (Node >= 18). Read-only: only eth_* read calls, no signing, no writes.
 //
-//   node scripts/bnp-registry-stats.mjs --contract 0x... [--rpc URL] [--from-block N] [--to-block latest] [--out stats.json]
+//   node scripts/bnp-registry-stats.mjs --contract 0x... [--rpc URL] [--from-block N] [--to-block latest] [--initial-issuer 0x...] [--now UNIX_SEC] [--out stats.json]
 //
 // Why this exists: BusinessNetworkRegistry has no on-chain counters/enumeration, emits no event on
 // initial deployment for `issuer`, emits no event on member expiry, and silently invalidates offers
@@ -273,22 +273,57 @@ async function getLogsAdaptive(rpcUrl, contract, from, to, out) {
   }
 }
 
+const USAGE = `Usage: node scripts/bnp-registry-stats.mjs --contract <0x...> [options]
+
+Options:
+  --contract <addr>        BusinessNetworkRegistry contract address (required)
+  --rpc <url>              JSON-RPC URL (default: $RPC_URL or https://bsc-rpc.publicnode.com)
+  --from-block <n>         Start block number (default: 0)
+  --to-block <n|latest>    End block number or "latest" (default: latest)
+  --initial-issuer <addr>  Initial issuer address if not inferable from logs
+  --now <unix-sec>         Evaluation timestamp in seconds (default: toBlock timestamp)
+  --out <file>             Write JSON report to file instead of stdout
+  -h, --help               Show this help message`;
+
+function parseNonNegInt(raw, flag) {
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n < 0) throw new Error(`${flag} must be a non-negative integer`);
+  return n;
+}
+
 async function main() {
-  const arg = (name, dflt) => { const i = process.argv.indexOf(name); return i < 0 ? dflt : (process.argv[i + 1] ?? true); };
+  const argv = process.argv.slice(2);
+  if (argv.includes("--help") || argv.includes("-h")) {
+    console.log(USAGE);
+    return;
+  }
+  const arg = (name, dflt) => {
+    const i = argv.indexOf(name);
+    if (i < 0) return dflt;
+    const val = argv[i + 1];
+    if (val === undefined || val.startsWith("--")) throw new Error(`${name} requires a value`);
+    return val;
+  };
   const contract = arg("--contract", "");
-  if (!/^0x[0-9a-fA-F]{40}$/.test(String(contract))) {
+  if (!/^0x[0-9a-fA-F]{40}$/.test(contract)) {
     throw new Error("--contract <0x40-hex-address> is required for live RPC scan");
+  }
+  const initialIssuerArg = arg("--initial-issuer", "");
+  if (initialIssuerArg && !/^0x[0-9a-fA-F]{40}$/.test(initialIssuerArg)) {
+    throw new Error("--initial-issuer must be a 0x40-hex address");
   }
   const rpcUrl = arg("--rpc", process.env.RPC_URL || "https://bsc-rpc.publicnode.com");
   const out = arg("--out", "");
-  const fromBlock = Number(arg("--from-block", 0));
+  const fromBlock = parseNonNegInt(arg("--from-block", "0"), "--from-block");
   const toArg = arg("--to-block", "latest");
+  const nowArg = arg("--now", "");
 
   const chainId = num(await rpc(rpcUrl, "eth_chainId", []));
   const latest = num(await rpc(rpcUrl, "eth_blockNumber", []));
-  const toBlock = toArg === "latest" ? latest : Math.min(latest, Number(toArg));
+  const toBlock = toArg === "latest" ? latest : Math.min(latest, parseNonNegInt(toArg, "--to-block"));
+  if (fromBlock > toBlock) throw new Error(`--from-block (${fromBlock}) exceeds --to-block (${toBlock})`);
   const latestBlock = await rpc(rpcUrl, "eth_getBlockByNumber", [hex(toBlock), false]);
-  const nowSec = Number(arg("--now", num(latestBlock.timestamp)));
+  const nowSec = nowArg ? parseNonNegInt(nowArg, "--now") : num(latestBlock.timestamp);
 
   const call = (sel, blockTag = hex(toBlock)) => rpc(rpcUrl, "eth_call", [{ to: contract, data: sel }, blockTag]);
   const [onChainOwner, onChainIssuer, onChainEpoch] = await Promise.all([
@@ -309,7 +344,8 @@ async function main() {
     if (!(bn in blockTime)) blockTime[bn] = num((await rpc(rpcUrl, "eth_getBlockByNumber", [l.blockNumber, false])).timestamp);
   }
   const events = raw.map(l => decodeLog(l, blockTime[num(l.blockNumber)], null));
-  const summary = replayRegistryEvents(events, { nowSec });
+  const initialIssuer = initialIssuerArg || (onChainEpoch === 1 ? onChainIssuer : null);
+  const summary = replayRegistryEvents(events, { nowSec, initialIssuer });
 
   const result = {
     schema: "bnp-registry-stats/v1",

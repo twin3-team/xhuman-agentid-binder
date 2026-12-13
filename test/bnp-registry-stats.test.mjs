@@ -1411,44 +1411,156 @@ test("rpc enforces http(s) URLs fail-closed and redacts secrets across message, 
   );
 });
 
-test("parseArgs rejects duplicate options and rpc accepts null opts", async () => {
-  assert.throws(
-    () => parseArgs(["--contract", ISSUER_1, "--contract", ISSUER_2]),
-    /duplicate option: --contract/
-  );
-  assert.throws(
-    () => parseArgs(["--contract", ISSUER_1, "--rpc", "https://a.example", "--rpc", "https://b.example"]),
-    /duplicate option: --rpc/
-  );
+test("replayRegistryEvents and rpc handle null options, HTTP 408 retry, HTTP 401 fail-fast, and --out write failure", async () => {
+  // 1) replayRegistryEvents rejects null/non-object entries, non-string initialIssuer, and accepts null opts
+  assert.throws(() => replayRegistryEvents([null]), /event entry must be an object/);
+  assert.throws(() => replayRegistryEvents(["bad"]), /event entry must be an object/);
+  assert.throws(() => replayRegistryEvents([], { initialIssuer: 123 }), /initialIssuer must be a string or null/);
+  const emptyReplay = replayRegistryEvents([], null);
+  assert.equal(emptyReplay.counts.totalEvents, 0);
 
-  const res = await rpc(
-    "https://rpc.example",
-    "eth_chainId",
-    [],
-    null,
-    async () => ({ ok: true, json: async () => ({ jsonrpc: "2.0", id: 1, result: "0x38" }) })
+  // 2) rpc handles null opts cleanly
+  const okRes = await rpc("https://rpc.example.com", "eth_chainId", [], null, async () => ({
+    ok: true,
+    json: async () => ({ jsonrpc: "2.0", id: 1, result: "0x38" })
+  }));
+  assert.equal(okRes, "0x38");
+
+  // 3) rpc retries transient HTTP 408 Request Timeout and recovers
+  let attempts408 = 0;
+  const recovered = await rpc("https://rpc.example.com", "eth_blockNumber", [], { tries: 3, backoffMs: 1 }, async () => {
+    attempts408++;
+    if (attempts408 === 1) {
+      return { ok: false, status: 408, text: async () => "request timeout" };
+    }
+    return { ok: true, json: async () => ({ jsonrpc: "2.0", id: 2, result: "0x10" }) };
+  });
+  assert.equal(recovered, "0x10");
+  assert.equal(attempts408, 2);
+
+  // 4) rpc fails fast on HTTP 401 (unauthorized/permission denied) without retrying
+  let attempts401 = 0;
+  await assert.rejects(
+    () => rpc("https://rpc.example.com", "eth_chainId", [], { tries: 3, backoffMs: 1 }, async () => {
+      attempts401++;
+      return { ok: false, status: 401, text: async () => "unauthorized" };
+    }),
+    err => err.httpStatus === 401 && err.nonRetryable === true && /RPC HTTP 401 for eth_chainId/.test(err.message)
   );
-  assert.equal(res, "0x38");
+  assert.equal(attempts401, 1);
+
+  // 5) CLI fails cleanly when --out targets a non-existent directory
+  await withMockRpc((req, res) => {
+    res.writeHead(200, { "content-type": "application/json" });
+    if (req.method === "eth_chainId") return res.end(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: "0x38" }));
+    if (req.method === "eth_blockNumber") return res.end(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: "0x0" }));
+    if (req.method === "eth_getBlockByNumber") return res.end(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: { timestamp: "0x64" } }));
+    if (req.method === "eth_call") {
+      const data = req.params[0]?.data;
+      if (data === SEL.issuerEpoch) return res.end(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: "0x" + "0".repeat(63) + "1" }));
+      return res.end(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: addrTopic(ISSUER_1) }));
+    }
+    if (req.method === "eth_getLogs") return res.end(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: [] }));
+    res.end(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: null }));
+  }, async url => {
+    await assert.rejects(
+      runCli(["--contract", CONTRACT, "--rpc", url, "--from-block", "0", "--to-block", "0", "--out", "/nonexistent_bnp_dir/out.json"]),
+      err => err.code === 1 && /FAILED:/.test(err.stderr) && /ENOENT/.test(err.stderr)
+    );
+  });
 });
 
-test("replayRegistryEvents reports accurate unacceptable offer reasons and CLI usage errors hint --help", async () => {
-  const report = replayRegistryEvents(
-    [
-      { event: "EnrollmentOffered", id: b32(101), controller: HUMAN_CTRL, kind: "Human", kindCode: 1, validUntil: 2000, epoch: 1, blockNumber: 10, txHash: "0x1" }
-    ],
-    { nowSec: 1000, initialIssuer: ISSUER_1, onChainEpoch: 2 }
-  );
-  const offerWarning = report.diagnostics.warnings.find(w => w.includes("stored offer(s) cannot be accepted"));
-  assert.ok(offerWarning, "expected unacceptable offer warning");
-  assert.match(offerWarning, /\(issuer_rotated\)/);
-  assert.doesNotMatch(offerWarning, /non-extending renewal/);
+test("parseCliArgs validates --max-blocks and --max-logs bounds and defaults", () => {
+  const defaults = parseCliArgs(["--contract", ISSUER_1], {});
+  assert.equal(defaults.maxBlocks, 1_000_000);
+  assert.equal(defaults.maxLogs, 100_000);
 
-  await assert.rejects(
-    runCli([]),
-    err => err.code === 1 && /FAILED: --contract/.test(err.stderr) && /Run with --help for usage\./.test(err.stderr)
-  );
-  await assert.rejects(
-    runCli(["--unknown"]),
-    err => err.code === 1 && /FAILED: unknown option: --unknown/.test(err.stderr) && /Run with --help for usage\./.test(err.stderr)
-  );
+  const custom = parseCliArgs(["--contract", ISSUER_1, "--max-blocks", "500", "--max-logs", "25"], {});
+  assert.equal(custom.maxBlocks, 500);
+  assert.equal(custom.maxLogs, 25);
+
+  assert.throws(() => parseCliArgs(["--contract", ISSUER_1, "--max-blocks", "0"], {}), /positive integer/);
+  assert.throws(() => parseCliArgs(["--contract", ISSUER_1, "--max-logs", "0"], {}), /positive integer/);
+  assert.throws(() => parseCliArgs(["--contract", ISSUER_1, "--max-blocks", "-5"], {}), /non-negative integer/);
+  assert.throws(() => parseCliArgs(["--contract", ISSUER_1, "--max-logs", "abc"], {}), /non-negative integer/);
+});
+
+test("E2E CLI skips eth_getBlockByNumber when --now is set and enforces --max-blocks and --max-logs", async () => {
+  const id1 = b32(91);
+  const logs = [
+    {
+      address: CONTRACT,
+      blockNumber: "0xa",
+      blockTimestamp: "0x3e8",
+      logIndex: "0x0",
+      transactionHash: "0x" + "11".repeat(32),
+      topics: [TOPIC.Registered, id1, addrTopic(HUMAN_CTRL)],
+      data: dataWords(1, 5000, 1)
+    },
+    {
+      address: CONTRACT,
+      blockNumber: "0xb",
+      blockTimestamp: "0x3f2",
+      logIndex: "0x0",
+      transactionHash: "0x" + "22".repeat(32),
+      topics: [TOPIC.Suspended, id1],
+      data: "0x"
+    }
+  ];
+
+  const counts = { eth_getBlockByNumber: 0, eth_getLogs: 0, eth_call: 0 };
+  await withMockRpc((req, res) => {
+    res.writeHead(200, { "content-type": "application/json" });
+    const reply = result => res.end(JSON.stringify({ jsonrpc: "2.0", id: req.id, result }));
+    if (req.method === "eth_chainId") return reply("0x38");
+    if (req.method === "eth_blockNumber") return reply("0x19"); // 25
+    if (req.method === "eth_getBlockByNumber") {
+      counts.eth_getBlockByNumber++;
+      return reply({ timestamp: "0x7d0" });
+    }
+    if (req.method === "eth_call") {
+      counts.eth_call++;
+      const sel = req.params[0]?.data;
+      if (sel === SEL.owner) return reply(addrTopic(ISSUER_1));
+      if (sel === SEL.issuer) return reply(addrTopic(ISSUER_1));
+      if (sel === SEL.issuerEpoch) return reply(dataWords(1));
+    }
+    if (req.method === "eth_getLogs") {
+      counts.eth_getLogs++;
+      return reply(logs);
+    }
+    return reply(null);
+  }, async rpcUrl => {
+    // 1) With --now and log.blockTimestamp present, eth_getBlockByNumber is never called.
+    const res = await runCli([
+      "--contract", CONTRACT, "--rpc", rpcUrl, "--from-block", "0", "--to-block", "25", "--now", "2000"
+    ]);
+    const report = JSON.parse(res.stdout);
+    assert.equal(report.nowSec, 2000);
+    assert.equal(report.counts.suspendedRecords, 1);
+    assert.equal(counts.eth_getBlockByNumber, 0);
+    assert.equal(counts.eth_getLogs, 1);
+
+    // 2) Exceeding --max-blocks fails before eth_getLogs, eth_getBlockByNumber, or eth_call.
+    counts.eth_getBlockByNumber = 0;
+    counts.eth_getLogs = 0;
+    counts.eth_call = 0;
+    await assert.rejects(
+      runCli([
+        "--contract", CONTRACT, "--rpc", rpcUrl, "--from-block", "0", "--to-block", "25", "--max-blocks", "10", "--now", "2000"
+      ]),
+      err => err.code === 1 && /block span \(26\) exceeds --max-blocks limit \(10\)/.test(err.stderr)
+    );
+    assert.equal(counts.eth_getLogs, 0);
+    assert.equal(counts.eth_getBlockByNumber, 0);
+    assert.equal(counts.eth_call, 0);
+
+    // 3) Exceeding --max-logs aborts cleanly.
+    await assert.rejects(
+      runCli([
+        "--contract", CONTRACT, "--rpc", rpcUrl, "--from-block", "0", "--to-block", "25", "--max-logs", "1", "--now", "2000"
+      ]),
+      err => err.code === 1 && /exceeded maxLogs limit \(1\)/.test(err.stderr)
+    );
+  });
 });

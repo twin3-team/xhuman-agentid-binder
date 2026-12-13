@@ -2,7 +2,7 @@
 // Read-only observability & event-replay tool for BusinessNetworkRegistry (BNP EVM reference).
 // Zero dependencies (Node >= 18). Read-only: only eth_* read calls, no signing, no writes.
 //
-//   node scripts/bnp-registry-stats.mjs --contract 0x... [--rpc URL] [--from-block N] [--to-block latest] [--out stats.json]
+//   node scripts/bnp-registry-stats.mjs --contract 0x... [--rpc URL] [--from-block N] [--to-block latest] [--initial-issuer 0x...] [--now UNIX_SEC] [--out stats.json]
 //
 // Why this exists: BusinessNetworkRegistry has no on-chain counters/enumeration, emits no event on
 // initial deployment for `issuer`, emits no event on member expiry, and silently invalidates offers
@@ -91,7 +91,22 @@ function parseNonNegInt(raw, flagName) {
   return n;
 }
 
+export const USAGE = `Usage: node scripts/bnp-registry-stats.mjs --contract <0x...> [options]
+
+Options:
+  --contract <addr>        BusinessNetworkRegistry contract address (required)
+  --rpc <url>              JSON-RPC URL (default: $RPC_URL or https://bsc-rpc.publicnode.com)
+  --from-block <n>         Start block number (default: 0)
+  --to-block <n|latest>    End block number or "latest" (default: latest)
+  --initial-issuer <addr>  Initial issuer address if not inferable from logs
+  --now <unix-sec>         Evaluation timestamp in seconds (default: toBlock timestamp)
+  --out <file>             Write JSON report to file instead of stdout
+  -h, --help               Show this help message`;
+
 export function parseCliArgs(argv = process.argv.slice(2), env = process.env) {
+  if (argv.includes("--help") || argv.includes("-h")) {
+    return { help: true };
+  }
   const getVal = (name, dflt) => {
     const i = argv.indexOf(name);
     if (i < 0) return dflt;
@@ -106,6 +121,12 @@ export function parseCliArgs(argv = process.argv.slice(2), env = process.env) {
   if (!/^0x[0-9a-fA-F]{40}$/.test(String(contract))) {
     throw new Error("--contract <0x40-hex-address> is required for live RPC scan");
   }
+  const initialIssuerRaw = getVal("--initial-issuer", "");
+  if (initialIssuerRaw !== "" && !/^0x[0-9a-fA-F]{40}$/.test(String(initialIssuerRaw))) {
+    throw new Error("--initial-issuer must be a 0x40-hex address");
+  }
+  const initialIssuer = initialIssuerRaw ? initialIssuerRaw.toLowerCase() : null;
+
   const rpcUrl = getVal("--rpc", env.RPC_URL || "https://bsc-rpc.publicnode.com");
   sanitizeRpcUrl(rpcUrl);
 
@@ -127,7 +148,7 @@ export function parseCliArgs(argv = process.argv.slice(2), env = process.env) {
   const nowRaw = getVal("--now", null);
   const nowSec = nowRaw === null ? null : parseNonNegInt(nowRaw, "--now");
 
-  return { contract: contract.toLowerCase(), rpcUrl, out, fromBlock, toBlock, nowSec };
+  return { help: false, contract: contract.toLowerCase(), initialIssuer, rpcUrl, out, fromBlock, toBlock, nowSec };
 }
 
 export function decodeLog(l, ts = 0, from = null) {
@@ -365,7 +386,12 @@ async function getLogsAdaptive(rpcUrl, contract, from, to, out) {
 }
 
 async function main() {
-  const { contract, rpcUrl, out, fromBlock, toBlock: toArg, nowSec: nowOverride } = parseCliArgs();
+  const parsed = parseCliArgs();
+  if (parsed.help) {
+    console.log(USAGE);
+    return;
+  }
+  const { contract, initialIssuer: initialIssuerArg, rpcUrl, out, fromBlock, toBlock: toArg, nowSec: nowOverride } = parsed;
 
   const chainId = num(await rpc(rpcUrl, "eth_chainId", []));
   const latest = num(await rpc(rpcUrl, "eth_blockNumber", []));
@@ -395,7 +421,8 @@ async function main() {
     if (!(bn in blockTime)) blockTime[bn] = num((await rpc(rpcUrl, "eth_getBlockByNumber", [l.blockNumber, false])).timestamp);
   }
   const events = raw.map(l => decodeLog(l, blockTime[num(l.blockNumber)], null));
-  const summary = replayRegistryEvents(events, { nowSec });
+  const initialIssuer = initialIssuerArg || (onChainEpoch === 1 ? onChainIssuer : null);
+  const summary = replayRegistryEvents(events, { nowSec, initialIssuer });
 
   const result = {
     schema: "bnp-registry-stats/v1",

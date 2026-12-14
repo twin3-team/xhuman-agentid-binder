@@ -943,6 +943,16 @@ const requireBlock = (block, blockTag) => {
   return block;
 };
 
+async function fetchBlockTimestamp(rpcUrl, bn) {
+  let block;
+  try {
+    block = await rpc(rpcUrl, "eth_getBlockByNumber", [hex(bn), false]);
+  } catch (err) {
+    throw new Error(`block ${bn}: ${err.message}`, { cause: err });
+  }
+  return requireHexInt(requireBlock(block, bn).timestamp, `block[${bn}].timestamp`);
+}
+
 function sameLogEvent(a, b) {
   const sameHex = (x, y) => x === y ||
     (typeof x === "string" && typeof y === "string" && x.toLowerCase() === y.toLowerCase());
@@ -973,11 +983,7 @@ async function main() {
   if (opts.fromBlock > toBlock) {
     throw new Error(`--from-block (${opts.fromBlock}) exceeds target block (${toBlock})`);
   }
-  const latestBlock = requireBlock(
-    await rpc(opts.rpcUrl, "eth_getBlockByNumber", [hex(toBlock), false]),
-    toBlock
-  );
-  const latestBlockTs = requireHexInt(latestBlock.timestamp, `block[${toBlock}].timestamp`);
+  const latestBlockTs = await fetchBlockTimestamp(opts.rpcUrl, toBlock);
   const nowSec = opts.nowSec ?? latestBlockTs;
 
   const call = (sel, blockTag = hex(toBlock)) => rpc(opts.rpcUrl, "eth_call", [{ to: opts.contract, data: sel }, blockTag]);
@@ -1041,11 +1047,7 @@ async function main() {
     if (!(bn in blockTime)) missingBlocks.add(bn);
   }
   await mapWithConcurrency([...missingBlocks], DEFAULT_BLOCK_CONCURRENCY, async (bn) => {
-    const blk = requireBlock(
-      await rpc(opts.rpcUrl, "eth_getBlockByNumber", [hex(bn), false]),
-      bn
-    );
-    blockTime[bn] = requireHexInt(blk.timestamp, `block[${bn}].timestamp`);
+    blockTime[bn] = await fetchBlockTimestamp(opts.rpcUrl, bn);
   });
   const events = keyed.map(({ l, bn, li }) => {
     try {

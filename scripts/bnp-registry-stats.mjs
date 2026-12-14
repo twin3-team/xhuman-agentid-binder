@@ -247,6 +247,10 @@ export function decodeLog(l, ts = 0, from = null) {
 }
 
 export function replayRegistryEvents(events, opts = {}) {
+  return replayEvents(events, opts, 1);
+}
+
+function replayEvents(events, opts, snapshotEpoch) {
   const { nowSec = Math.floor(Date.now() / 1000), initialIssuer = null, initialEpoch = 1, onChainEpoch = null } = opts ?? {};
   if (!Array.isArray(events)) {
     throw new Error("events must be an array");
@@ -422,12 +426,15 @@ export function replayRegistryEvents(events, opts = {}) {
   }
 
   // Evaluate remaining offers against nowSec and existing records (mirrors acceptEnrollment L73-L80).
+  // A newer snapshot rules out stale offers even if the rotation log is missing.
+  // Keep the replayed epoch intact for the report's drift warning.
+  const offerEpoch = Math.max(issuerEpoch, snapshotEpoch);
   const pendingAcceptableOffers = [];
   const unacceptableOffers = [];
   for (const o of offers.values()) {
     const r = records.get(o.id);
     let invalidReason = null;
-    if (o.epoch !== issuerEpoch) invalidReason = "issuer_rotated";
+    if (o.epoch !== offerEpoch) invalidReason = "issuer_rotated";
     else if (o.validUntil <= nowSec) invalidReason = "expired";
     else if (r && r.revoked) invalidReason = "revoked";
     else if (r && !r.suspended && r.validUntil >= o.validUntil) invalidReason = "non_extending_renewal";
@@ -859,7 +866,7 @@ export function buildStatsReport(params) {
   // onChainSnapshot.issuer is the initial issuer.
   const effectiveInitialIssuer =
     initialIssuer ?? (issuerEpoch === 1 ? issuer : null);
-  const summary = replayRegistryEvents(events, { nowSec, initialIssuer: effectiveInitialIssuer });
+  const summary = replayEvents(events, { nowSec, initialIssuer: effectiveInitialIssuer }, issuerEpoch);
 
   const snapshotOwner = owner.toLowerCase();
   if (summary.state.owner !== null && summary.state.owner !== snapshotOwner) {

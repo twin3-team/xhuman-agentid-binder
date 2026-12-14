@@ -278,6 +278,29 @@ test("buildStatsReport emits bnp-registry-stats/v1 schema, resolves epoch-1 issu
   assert.ok(drifted.diagnostics.warnings.some(m => m.includes("Replayed issuerEpoch")));
 });
 
+test("report excludes stale offers when the snapshot shows a missing issuer rotation", () => {
+  const reportAt = issuerEpoch => buildStatsReport({
+    rpcUrl: "https://rpc.example", chainId: 56, contract: ENT_CTRL,
+    fromBlock: 10, toBlock: 50, nowSec: 300,
+    onChainSnapshot: { owner: HUMAN_CTRL, issuer: ISSUER_2, issuerEpoch },
+    events: [
+      { event: "Registered", id: b32(1), kind: "Human", validUntil: 500, epoch: 2 },
+      { event: "EnrollmentOffered", id: b32(1), kind: "Human", validUntil: 600, epoch: 2 }
+    ]
+  });
+
+  assert.equal(reportAt(2).counts.pendingAcceptableOffers, 1);
+  const report = reportAt(3);
+  assert.equal(report.counts.pendingAcceptableOffers, 0);
+  assert.deepEqual(report.pendingAcceptableOffers, []);
+  assert.equal(report.counts.unacceptableStoredOffers, 1);
+  assert.equal(report.unacceptableOffers[0].invalidReason, "issuer_rotated");
+  assert.equal(report.diagnostics.silentOfferInvalidationsByReason.issuer_rotated, 1);
+  assert.equal(report.counts.activeHuman, 1);
+  assert.equal(report.state.issuerEpoch, 2);
+  assert.ok(report.diagnostics.warnings.some(m => m.includes("Replayed issuerEpoch (2)")));
+});
+
 test("decodeLog rejects malformed topics on known events", () => {
   assert.throws(
     () => decodeLog({ topics: [TOPIC.IssuerChanged], data: dataWords(2) }, 100),

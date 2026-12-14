@@ -1005,7 +1005,13 @@ async function main() {
     );
     blockTime[bn] = requireHexInt(blk.timestamp, `block[${bn}].timestamp`);
   });
-  const events = keyed.map(({ l, bn }) => decodeLog(l, blockTime[bn], null));
+  const events = keyed.map(({ l, bn, li }) => {
+    try {
+      return decodeLog(l, blockTime[bn], null);
+    } catch (err) {
+      throw new Error(`Cannot decode log at block ${bn}, logIndex ${li}: ${err.message}`, { cause: err });
+    }
+  });
   const result = buildStatsReport({
     rpcUrl: sanitizeRpcUrl(opts.rpcUrl),
     chainId,

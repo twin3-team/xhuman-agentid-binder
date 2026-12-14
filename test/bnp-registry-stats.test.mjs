@@ -2145,3 +2145,28 @@ test("CLI checks returned block numbers before using target or historical timest
     }
   });
 });
+
+test("CLI identifies the failing block and log index without dumping the event", async () => {
+  const member = b32(123);
+  const base = { address: CONTRACT, blockNumber: "0xa", topics: [TOPIC.Registered, member, addrTopic(HUMAN_CTRL)] };
+  await withMockRpc(({ method, params, id }, res) => {
+    const reply = result => res.end(JSON.stringify({ jsonrpc: "2.0", id, result }));
+    if (method === "eth_chainId") return reply("0x38");
+    if (method === "eth_blockNumber") return reply("0xa");
+    if (method === "eth_getBlockByNumber") return reply({ timestamp: "0x64" });
+    if (method === "eth_call") return reply(params[0].data === SEL.issuerEpoch ? b32(1) : addrTopic(ISSUER_1));
+    if (method === "eth_getLogs") return reply([
+      { ...base, logIndex: "0x10", data: dataWords(1, 500) },
+      { ...base, logIndex: "0x2", data: dataWords(1, 500, 1) }
+    ]);
+    return reply(null);
+  }, async url => {
+    await assert.rejects(runCli(["--contract", CONTRACT, "--rpc", url]), err => {
+      assert.equal(err.code, 1);
+      assert.equal(err.stdout, "");
+      assert.match(err.stderr, /FAILED: Cannot decode log at block 10, logIndex 16: invalid or short log data at word 2/);
+      assert.ok(!err.stderr.includes(member));
+      return true;
+    });
+  });
+});

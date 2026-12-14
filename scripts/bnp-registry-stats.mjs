@@ -954,9 +954,14 @@ async function main() {
   }
   const keyed = [];
   const seenLogs = new Set();
+  let removedLogs = 0;
+  let duplicateLogs = 0;
   for (const l of raw) {
     if (!l || typeof l !== "object") throw new Error("eth_getLogs returned non-object log entry");
-    if (l.removed === true) continue;
+    if (l.removed === true) {
+      removedLogs++;
+      continue;
+    }
     if (l.address != null && String(l.address).toLowerCase() !== opts.contract) {
       throw new Error(`eth_getLogs returned log for unexpected address ${String(l.address)}`);
     }
@@ -966,7 +971,10 @@ async function main() {
     }
     const li = requireHexInt(l.logIndex, "log.logIndex");
     const key = `${bn}:${li}`;
-    if (seenLogs.has(key)) continue;
+    if (seenLogs.has(key)) {
+      duplicateLogs++;
+      continue;
+    }
     seenLogs.add(key);
     keyed.push({ l, bn, li });
   }
@@ -1037,7 +1045,8 @@ async function main() {
   console.error(
     `active=${result.counts.activeRecords} (human=${result.counts.activeHuman}, enterprise=${result.counts.activeEnterprise}) ` +
     `expired=${result.counts.expiredRecords} suspended=${result.counts.suspendedRecords} revoked=${result.counts.revokedRecords} ` +
-    `pendingOffers=${result.counts.pendingAcceptableOffers} silentInvalid=${result.counts.silentlyInvalidatedOffersTotal} epoch=${onChainEpoch}`
+    `pendingOffers=${result.counts.pendingAcceptableOffers} silentInvalid=${result.counts.silentlyInvalidatedOffersTotal} epoch=${onChainEpoch} ` +
+    `rawLogs=${raw.length} removedLogs=${removedLogs} duplicateLogs=${duplicateLogs}`
   );
 }
 

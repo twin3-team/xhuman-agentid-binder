@@ -1614,11 +1614,14 @@ test("CLI deduplicates duplicate (blockNumber, logIndex) logs returned by RPC", 
       if (data === SEL.issuerEpoch) return res.end(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: "0x" + "0".repeat(63) + "1" }));
       return res.end(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: addrTopic(ISSUER_1) }));
     }
-    if (req.method === "eth_getLogs") return res.end(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: [dupLog, dupLog] }));
+    if (req.method === "eth_getLogs") return res.end(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: [
+      { ...dupLog, removed: true }, dupLog, dupLog, { ...dupLog, removed: true }
+    ] }));
     res.end(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: null }));
   }, async url => {
     const res = await runCli(["--contract", CONTRACT, "--rpc", url, "--from-block", "0", "--to-block", "10"]);
     const report = JSON.parse(res.stdout);
+    assert.match(res.stderr, /rawLogs=4 removedLogs=2 duplicateLogs=1\b/);
     assert.equal(report.counts.totalEvents, 1);
     assert.equal(report.counts.registeredEvents, 1);
     assert.equal(report.counts.activeRecords, 1);
@@ -1784,7 +1787,8 @@ test("CLI replays registration and suspension across the 10,000-block scan bound
     }
     return reply(null);
   }, async url => {
-    const { stdout } = await runCli(["--contract", CONTRACT, "--rpc", url, "--from-block", "7"]);
+    const { stdout, stderr } = await runCli(["--contract", CONTRACT, "--rpc", url, "--from-block", "7"]);
+    assert.match(stderr, /rawLogs=2 removedLogs=0 duplicateLogs=0\b/);
     const report = JSON.parse(stdout);
     // Check requests too, since replay deduplication would hide overlapping windows.
     assert.deepEqual(ranges, [[7, 10006], [10007, 10007]]);

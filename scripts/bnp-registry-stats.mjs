@@ -136,9 +136,9 @@ Options:
   --contract <addr>        BusinessNetworkRegistry contract address (required)
   --rpc <url>              JSON-RPC URL (default: $RPC_URL or https://bsc-rpc.publicnode.com)
   --from-block <n>         Start block number (default: 0)
-  --to-block <n|latest>    End block number or "latest" (default: latest)
+  --to-block <n|latest>    Inclusive end block, capped at the node's latest block (default: latest)
   --initial-issuer <addr>  Initial issuer address if not inferable from logs
-  --now <unix-sec>         Evaluation timestamp in seconds (default: toBlock timestamp)
+  --now <unix-sec>         Override expiry evaluation time without changing the scan range (default: last scanned block's timestamp)
   --out <file>             Write JSON report to file instead of stdout
   -h, --help               Show this help message`;
 

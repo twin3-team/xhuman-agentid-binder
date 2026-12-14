@@ -526,6 +526,7 @@ test("E2E CLI scans JSON-RPC, bisects wide log ranges, infers initialIssuer, and
     ]);
     const partial = JSON.parse(limited.stdout);
     assert.deepEqual(partial.scannedBlocks, { from: 0, to: 25 });
+    assert.equal(partial.nowSec, timestamps[25]);
     assert.deepEqual(partial.counts, report.counts);
     assert.equal(partial.diagnostics.warnings.length, 1);
     const [warning] = partial.diagnostics.warnings;
@@ -552,6 +553,17 @@ test("E2E CLI scans JSON-RPC, bisects wide log ranges, infers initialIssuer, and
       assert.ok(stderr.startsWith(`active=${active} (human=${active}, enterprise=0)`));
       assert.ok(stderr.includes(`pendingOffers=${pending} silentInvalid=0`));
     }
+
+    // README example: changing the expiry clock cannot undo block 11's registration.
+    const earlierClock = await runCli([
+      "--contract", CONTRACT, "--rpc", rpcUrl,
+      "--from-block", "10", "--to-block", "11", "--now", String(timestamps[10])
+    ]);
+    const replay = JSON.parse(earlierClock.stdout);
+    assert.equal(replay.nowSec, timestamps[10]);
+    assert.equal(replay.scannedBlocks.to, 11);
+    assert.deepEqual(replay.records.map(r => r.id), [idH]);
+    assert.deepEqual(replay.pendingAcceptableOffers, []);
   } finally {
     server.close();
     rmSync(dir, { recursive: true, force: true });

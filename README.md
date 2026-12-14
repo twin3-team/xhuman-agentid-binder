@@ -274,6 +274,16 @@ node --test test/bnp-registry-stats.test.mjs   # decoder, replay, CLI, and schem
 
 Pass `--initial-issuer` if `issuerEpoch > 1` (the constructor sets `issuer` without emitting `IssuerChanged`).
 
+#### Historical reports / 歷史報表
+
+For a historical snapshot, start at or before the first registry event and set `--to-block` to the last block to include. Check `scannedBlocks.to` before using the counts. If the node is behind the requested block, a successful scan through the node's latest block still exits with code 0. Check stderr and `diagnostics.warnings`, then retry once the node catches up.
+
+查詢歷史狀態時，請從第一筆登記事件所在的區塊或更早處開始掃描，並用 `--to-block` 指定要納入的最後一個區塊。使用統計數字前，請核對 `scannedBlocks.to`。若節點尚未同步到指定高度，工具成功掃描至節點最新區塊後仍會以代碼 0 結束。請查看標準錯誤輸出和 `diagnostics.warnings`，等節點同步後再重試。
+
+`--now` sets the expiry check time in Unix seconds (`nowSec`). It defaults to the timestamp of the last block scanned. For example, if block 10 contains an offer and block 11 registers the member, `--to-block 10` shows the offer. With `--to-block 11`, setting `--now` to block 10's timestamp still shows the registration.
+
+`--now` 以 Unix 秒數指定判斷是否到期的時間（`nowSec`），預設採用實際掃描的最後一個區塊時間。假設區塊 10 發出邀請，區塊 11 完成登記，使用 `--to-block 10` 會看到邀請。使用 `--to-block 11` 時，即使把 `--now` 設為區塊 10 的時間，報表仍會顯示登記紀錄。
+
 ### Reference limitations (pre-release blockers)
 
 * Missing production-grade identity/issuer proof integration, privacy assessment, controller recovery/rotation, testnet audit, and authorized chain selection.

@@ -645,6 +645,13 @@ export async function rpc(rpcUrl, method, params, opts = {}, fetchImpl = fetch) 
       if (!j || typeof j !== "object") {
         throw new Error(`Invalid JSON-RPC response for ${method}`);
       }
+      // Some providers include result: null alongside a range error.
+      if (j.result != null && Object.hasOwn(j, "error")) {
+        throw Object.assign(
+          new Error(`Invalid JSON-RPC response for ${method}: both result and error present`),
+          { nonRetryable: true }
+        );
+      }
       if (j.error) {
         throw Object.assign(
           new Error(`RPC ${method} error (${j.error.code ?? "?"}): ${j.error.message || `RPC error ${j.error.code}`}`),

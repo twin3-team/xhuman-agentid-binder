@@ -721,6 +721,30 @@ const withMockRpc = async (handler, fn) => {
   }
 };
 
+test("getLogsAdaptive rejects a non-null result alongside an error field without retrying or splitting", async () => {
+  for (const error of [null, { code: -32005, message: "range too wide" }]) {
+    let requests = 0;
+    const out = [{ blockNumber: "0x1" }];
+    await withMockRpc((req, res) => {
+      requests++;
+      res.end(JSON.stringify({
+        jsonrpc: "2.0", id: req.id, result: [{ blockNumber: "0x2" }], error
+      }));
+    }, async url => {
+      await assert.rejects(
+        getLogsAdaptive(url, ISSUER_1, 2, 5, out, { backoffMs: 0 }),
+        {
+          message: /Invalid JSON-RPC response for eth_getLogs.*both result and error/,
+          nonRetryable: true,
+          logRange: { from: 2, to: 5 }
+        }
+      );
+    });
+    assert.equal(requests, 1);
+    assert.deepEqual(out, [{ blockNumber: "0x1" }]);
+  }
+});
+
 test("rpc retries transient HTTP 503, fails fast on 403, times out on hang, and rejects missing result", async () => {
   // 1) Transient 503 recovers on 2nd attempt
   let attempts503 = 0;

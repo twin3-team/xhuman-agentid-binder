@@ -2193,3 +2193,31 @@ test("CLI identifies the failing block and log index without dumping the event",
     });
   });
 });
+
+test("CLI keeps the latest offer when a batch arrives in reverse block order with reused log indices", async () => {
+  const member = b32(124);
+  const base = {
+    address: CONTRACT, logIndex: "0x0",
+    topics: [TOPIC.EnrollmentOffered, member, addrTopic(HUMAN_CTRL)]
+  };
+  // Sorting hex strings or trusting response order would restore the older offer.
+  const latest = { ...base, blockNumber: "0x10", data: dataWords(1, 6000, 1) };
+  const older = { ...base, blockNumber: "0x2", blockTimestamp: hex(900), data: dataWords(1, 5000, 1) };
+  await withMockRpc(({ method, params, id }, res) => {
+    const reply = result => res.end(JSON.stringify({ jsonrpc: "2.0", id, result }));
+    if (method === "eth_chainId") return reply("0x38");
+    if (method === "eth_blockNumber") return reply(latest.blockNumber);
+    if (method === "eth_getBlockByNumber") return reply({ timestamp: hex(1000) });
+    if (method === "eth_call") return reply(params[0].data === SEL.issuerEpoch ? b32(1) : addrTopic(ISSUER_1));
+    if (method === "eth_getLogs") return reply([latest, older, latest]);
+    return reply(null);
+  }, async url => {
+    const { stdout, stderr } = await runCli(["--contract", CONTRACT, "--rpc", url]);
+    const report = JSON.parse(stdout);
+    assert.match(stderr, /rawLogs=3 removedLogs=0 duplicateLogs=1\b/);
+    assert.equal(report.counts.offersEmitted, 2);
+    assert.equal(report.diagnostics.silentOfferInvalidationsByReason.replaced, 1);
+    assert.deepEqual(report.pendingAcceptableOffers.map(o => [o.id, o.blockNumber, o.validUntil]),
+      [[member, 16, 6000]]);
+  });
+});

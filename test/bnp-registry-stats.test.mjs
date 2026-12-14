@@ -2043,3 +2043,30 @@ test("CLI rejects logs outside the effective scan before fetching their timestam
     assert.deepEqual(lookups, ["0x5", "0x5"]);
   });
 });
+
+test("CLI replays out-of-order logs within a block by numeric logIndex", async () => {
+  const member = b32(122);
+  const base = { address: CONTRACT, blockNumber: "0x5" };
+  // Both arrival order and string sorting put 0x10 before 0x2, undoing the suspension.
+  const logs = [
+    { ...base, logIndex: "0x10", topics: [TOPIC.Suspended, member], data: "0x" },
+    { ...base, logIndex: "0x2", topics: [TOPIC.Registered, member, addrTopic(HUMAN_CTRL)],
+      data: dataWords(1, 5000, 1) }
+  ];
+  await withMockRpc(({ method, params, id }, res) => {
+    const reply = result => res.end(JSON.stringify({ jsonrpc: "2.0", id, result }));
+    if (method === "eth_chainId") return reply("0x38");
+    if (method === "eth_blockNumber") return reply(base.blockNumber);
+    if (method === "eth_getBlockByNumber") return reply({ timestamp: hex(1000) });
+    if (method === "eth_call") return reply(params[0].data === SEL.issuerEpoch ? b32(1) : addrTopic(ISSUER_1));
+    if (method === "eth_getLogs") return reply(logs);
+    return reply(null);
+  }, async url => {
+    const { stdout } = await runCli(["--contract", CONTRACT, "--rpc", url]);
+    const { counts } = JSON.parse(stdout);
+    assert.equal(counts.registeredEvents, 1);
+    assert.equal(counts.suspendedEvents, 1);
+    assert.equal(counts.suspendedRecords, 1);
+    assert.equal(counts.activeRecords, 0);
+  });
+});

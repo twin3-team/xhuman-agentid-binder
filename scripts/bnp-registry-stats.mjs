@@ -960,6 +960,9 @@ async function main() {
       throw new Error(`eth_getLogs returned log for unexpected address ${String(l.address)}`);
     }
     const bn = requireHexInt(l.blockNumber, "log.blockNumber");
+    if (bn < opts.fromBlock || bn > toBlock) {
+      throw new Error(`eth_getLogs returned block ${bn} outside scan range [${opts.fromBlock}, ${toBlock}]`);
+    }
     const li = requireHexInt(l.logIndex, "log.logIndex");
     const key = `${bn}:${li}`;
     if (seenLogs.has(key)) continue;

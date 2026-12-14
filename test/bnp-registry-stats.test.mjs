@@ -2012,3 +2012,34 @@ test("CLI rejects --from-block exceeding target block and unsafe hex integers", 
     );
   });
 });
+
+test("CLI rejects logs outside the effective scan before fetching their timestamps", async () => {
+  let blockNumber;
+  const lookups = [];
+  await withMockRpc(({ method, params, id }, res) => {
+    let result;
+    if (method === "eth_chainId") result = "0x38";
+    if (method === "eth_blockNumber") result = "0x5";
+    if (method === "eth_getBlockByNumber") {
+      lookups.push(params[0]);
+      result = { timestamp: "0x64" };
+    }
+    if (method === "eth_call") result = params[0].data === SEL.issuerEpoch ? b32(1) : addrTopic(ISSUER_1);
+    if (method === "eth_getLogs") result = [{
+      address: CONTRACT, blockNumber: hex(blockNumber), logIndex: "0x0",
+      topics: [TOPIC.Registered, b32(1), addrTopic(HUMAN_CTRL)],
+      data: dataWords(1, 500, 1)
+    }];
+    res.end(JSON.stringify({ jsonrpc: "2.0", id, result }));
+  }, async url => {
+    // The requested upper bound is clipped to the node's latest block (5).
+    for (blockNumber of [2, 6]) {
+      await assert.rejects(
+        runCli(["--contract", CONTRACT, "--rpc", url, "--from-block", "3", "--to-block", "9"]),
+        err => err.code === 1 && err.stdout === "" &&
+          err.stderr.includes(`eth_getLogs returned block ${blockNumber} outside scan range [3, 5]`)
+      );
+    }
+    assert.deepEqual(lookups, ["0x5", "0x5"]);
+  });
+});

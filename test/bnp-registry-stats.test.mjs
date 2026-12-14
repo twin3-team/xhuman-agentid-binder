@@ -2221,3 +2221,44 @@ test("CLI keeps the latest offer when a batch arrives in reverse block order wit
       [[member, 16, 6000]]);
   });
 });
+
+test("CLI refuses conflicting logs at one position before replaying either version", async () => {
+  const log = {
+    address: CONTRACT, blockNumber: "0xa", logIndex: "0xf",
+    blockHash: b32(101), transactionHash: b32(102),
+    topics: [TOPIC.Registered, b32(125), addrTopic(HUMAN_CTRL)],
+    data: dataWords(1, 5000, 1)
+  };
+  let batch;
+  await withMockRpc(({ method, params, id }, res) => {
+    const reply = result => res.end(JSON.stringify({ jsonrpc: "2.0", id, result }));
+    if (method === "eth_chainId") return reply("0x38");
+    if (method === "eth_blockNumber") return reply("0xa");
+    if (method === "eth_getBlockByNumber") return reply({ timestamp: hex(1000) });
+    if (method === "eth_call") return reply(params[0].data === SEL.issuerEpoch ? b32(1) : addrTopic(ISSUER_1));
+    if (method === "eth_getLogs") return reply(batch);
+    return reply(null);
+  }, async url => {
+    const args = ["--contract", CONTRACT, "--rpc", url];
+    const changed = { ...log, data: dataWords(1, 500, 1) };
+    for (batch of [
+      [log, changed], [changed, log],
+      [log, { ...log, topics: [TOPIC.Registered, b32(126), addrTopic(HUMAN_CTRL)] }],
+      [log, { ...log, blockHash: b32(103) }],
+      [log, { ...log, transactionHash: b32(104) }]
+    ]) {
+      await assert.rejects(runCli(args), err => {
+        assert.equal(err.code, 1);
+        assert.equal(err.stdout, "");
+        assert.match(err.stderr, /conflicting logs at block 10, logIndex 15/);
+        assert.ok(!err.stderr.includes(log.topics[1]));
+        return true;
+      });
+    }
+    const upperHex = value => "0x" + value.slice(2).toUpperCase();
+    batch = [log, { ...log, topics: log.topics.map(upperHex), data: upperHex(log.data) }];
+    const { stdout, stderr } = await runCli(args);
+    assert.equal(JSON.parse(stdout).counts.activeRecords, 1);
+    assert.match(stderr, /duplicateLogs=1\b/);
+  });
+});

@@ -928,6 +928,17 @@ const requireBlock = (block, blockTag) => {
   return block;
 };
 
+function sameLogEvent(a, b) {
+  const sameHex = (x, y) => x === y ||
+    (typeof x === "string" && typeof y === "string" && x.toLowerCase() === y.toLowerCase());
+  return sameHex(a.blockHash, b.blockHash) &&
+    sameHex(a.transactionHash, b.transactionHash) &&
+    sameHex(a.data, b.data) &&
+    Array.isArray(a.topics) && Array.isArray(b.topics) &&
+    a.topics.length === b.topics.length &&
+    a.topics.every((topic, i) => sameHex(topic, b.topics[i]));
+}
+
 async function main() {
   let opts;
   try {
@@ -966,7 +977,7 @@ async function main() {
     await getLogsAdaptive(opts.rpcUrl, opts.contract, from, Math.min(from + 9999, toBlock), raw);
   }
   const keyed = [];
-  const seenLogs = new Set();
+  const seenLogs = new Map();
   let removedLogs = 0;
   let duplicateLogs = 0;
   for (const l of raw) {
@@ -984,11 +995,16 @@ async function main() {
     }
     const li = requireHexInt(l.logIndex, "log.logIndex");
     const key = `${bn}:${li}`;
-    if (seenLogs.has(key)) {
+    const previous = seenLogs.get(key);
+    if (previous) {
+      // Never let RPC response order decide which state transition to replay.
+      if (!sameLogEvent(previous, l)) {
+        throw new Error(`eth_getLogs returned conflicting logs at block ${bn}, logIndex ${li}`);
+      }
       duplicateLogs++;
       continue;
     }
-    seenLogs.add(key);
+    seenLogs.set(key, l);
     keyed.push({ l, bn, li });
   }
   keyed.sort((a, b) => a.bn - b.bn || a.li - b.li);

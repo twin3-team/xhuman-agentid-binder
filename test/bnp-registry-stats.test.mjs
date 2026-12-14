@@ -1010,6 +1010,26 @@ test("mapWithConcurrency bounds in-flight workers and preserves order", async ()
   assert.ok(maxInFlight <= 2 && maxInFlight >= 1);
 });
 
+test("mapWithConcurrency keeps input indices when a slow first lookup finishes last", async () => {
+  let releaseFirst;
+  const first = new Promise(resolve => { releaseFirst = resolve; });
+  const completed = [];
+  const batch = mapWithConcurrency([30, 10, 30, 20], 2, async (value, index) => {
+    if (index === 0) await first;
+    completed.push(index);
+    return [value, index];
+  });
+
+  // The free worker can drain the queue even while the first lookup is pending.
+  await new Promise(resolve => setImmediate(resolve));
+  const beforeRelease = completed.slice();
+  releaseFirst();
+  const results = await batch;
+  assert.deepEqual(beforeRelease, [1, 2, 3]);
+  assert.deepEqual(completed, [1, 2, 3, 0]);
+  assert.deepEqual(results, [[30, 0], [10, 1], [30, 2], [20, 3]]);
+});
+
 test("mapWithConcurrency stops scheduling queued lookups after a worker fails", async () => {
   const started = [];
   const failure = new Error("block unavailable");

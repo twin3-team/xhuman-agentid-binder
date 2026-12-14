@@ -986,6 +986,9 @@ async function main() {
   let duplicateLogs = 0;
   for (const l of raw) {
     if (!l || typeof l !== "object") throw new Error("eth_getLogs returned non-object log entry");
+    if (Object.hasOwn(l, "removed") && typeof l.removed !== "boolean") {
+      throw new Error("eth_getLogs log.removed must be a boolean when present");
+    }
     if (l.removed === true) {
       removedLogs++;
       continue;

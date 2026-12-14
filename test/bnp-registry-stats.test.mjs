@@ -2296,6 +2296,38 @@ test("CLI refuses conflicting logs at one position before replaying either versi
   });
 });
 
+test("CLI requires a boolean removed field when present, even on duplicate logs", async () => {
+  const log = {
+    address: CONTRACT, blockNumber: "0xa", logIndex: "0x0", transactionHash: b32(102),
+    topics: [TOPIC.Registered, b32(125), addrTopic(HUMAN_CTRL)],
+    data: dataWords(1, 5000, 1)
+  };
+  let batch;
+  await withMockRpc(({ method, params, id }, res) => {
+    const reply = result => res.end(JSON.stringify({ jsonrpc: "2.0", id, result }));
+    if (method === "eth_chainId") return reply("0x38");
+    if (method === "eth_blockNumber") return reply("0xa");
+    if (method === "eth_getBlockByNumber") return reply({ timestamp: hex(1000) });
+    if (method === "eth_call") return reply(params[0].data === SEL.issuerEpoch ? b32(1) : addrTopic(ISSUER_1));
+    if (method === "eth_getLogs") return reply(batch);
+    return reply(null);
+  }, async url => {
+    const args = ["--contract", CONTRACT, "--rpc", url];
+    for (batch of [[{ ...log, removed: "true" }], [log, { ...log, removed: 1 }], [{ ...log, removed: null }]]) {
+      await assert.rejects(runCli(args), err => {
+        assert.equal(err.code, 1);
+        assert.equal(err.stdout, "");
+        assert.match(err.stderr, /log\.removed must be a boolean/);
+        return true;
+      });
+    }
+    batch = [{ ...log, removed: true }, { ...log, removed: false }, log];
+    const { stdout, stderr } = await runCli(args);
+    assert.equal(JSON.parse(stdout).counts.activeRecords, 1);
+    assert.match(stderr, /rawLogs=3 removedLogs=1 duplicateLogs=1\b/);
+  });
+});
+
 test("CLI reports only the failing eth_getLogs subrange after nested splits", async () => {
   const ranges = [];
   await withMockRpc(({ method, params, id }, res) => {

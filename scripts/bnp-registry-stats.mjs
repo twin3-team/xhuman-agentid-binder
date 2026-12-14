@@ -986,11 +986,17 @@ async function main() {
   const latestBlockTs = await fetchBlockTimestamp(opts.rpcUrl, toBlock);
   const nowSec = opts.nowSec ?? latestBlockTs;
 
-  const call = (sel, blockTag = hex(toBlock)) => rpc(opts.rpcUrl, "eth_call", [{ to: opts.contract, data: sel }, blockTag]);
+  const call = async field => {
+    try {
+      return await rpc(opts.rpcUrl, "eth_call", [{ to: opts.contract, data: SEL[field] }, hex(toBlock)]);
+    } catch (err) {
+      throw new Error(`block ${toBlock}, ${field}(): ${err.message}`, { cause: err });
+    }
+  };
   const [onChainOwner, onChainIssuer, onChainEpoch] = await Promise.all([
-    call(SEL.owner).then(r => requireAddressResult(r, "owner()", opts.contract)),
-    call(SEL.issuer).then(r => requireAddressResult(r, "issuer()", opts.contract)),
-    call(SEL.issuerEpoch).then(r => requireHexInt(requireWordResult(r, "issuerEpoch()", opts.contract), "issuerEpoch()"))
+    call("owner").then(r => requireAddressResult(r, "owner()", opts.contract)),
+    call("issuer").then(r => requireAddressResult(r, "issuer()", opts.contract)),
+    call("issuerEpoch").then(r => requireHexInt(requireWordResult(r, "issuerEpoch()", opts.contract), "issuerEpoch()"))
   ]);
 
   const raw = [];

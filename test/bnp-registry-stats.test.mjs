@@ -2491,3 +2491,33 @@ test("getLogsAdaptive stops on provider throttling and retries the full range af
     });
   }
 });
+
+test("CLI identifies the failed snapshot getter and effective block before scanning logs", async () => {
+  let failedField;
+  let logRequests = 0;
+  await withMockRpc(({ method, params, id }, res) => {
+    const reply = result => res.end(JSON.stringify({ jsonrpc: "2.0", id, result }));
+    if (method === "eth_chainId") return reply("0x38");
+    if (method === "eth_blockNumber") return reply("0xa");
+    if (method === "eth_getBlockByNumber") return reply({ timestamp: "0x64" });
+    if (method === "eth_call") {
+      if (params[0].data === SEL[failedField]) {
+        return res.end(JSON.stringify({ jsonrpc: "2.0", id, error: { code: -32001, message: "state unavailable" } }));
+      }
+      return reply(params[0].data === SEL.issuerEpoch ? b32(1) : addrTopic(ISSUER_1));
+    }
+    if (method === "eth_getLogs") logRequests++;
+    return reply([]);
+  }, async url => {
+    for (failedField of ["owner", "issuer", "issuerEpoch"]) {
+      await assert.rejects(runCli(["--contract", CONTRACT, "--rpc", url, "--to-block", "12"]), err => {
+        assert.equal(err.code, 1);
+        assert.equal(err.stdout, "");
+        assert.equal(err.stderr.trim(),
+          `FAILED: block 10, ${failedField}(): RPC eth_call error (-32001): state unavailable`);
+        return true;
+      });
+    }
+    assert.equal(logRequests, 0);
+  });
+});

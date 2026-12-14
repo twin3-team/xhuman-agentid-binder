@@ -2415,3 +2415,34 @@ test("CLI rejects conflicting block timestamps before replay and recovers with c
     assert.match(stderr, /duplicateLogs=2\b/);
   });
 });
+
+test("getLogsAdaptive stops on provider throttling and retries the full range after recovery", async () => {
+  for (const error of [
+    { code: -32005, message: "Rate limit exceeded" },
+    { code: -32000, message: "Too many requests" },
+    { code: 429, message: "Limit exceeded" },
+    { code: -32005, message: "Daily quota exceeded" }
+  ]) {
+    const ranges = [];
+    let throttled = true;
+    await withMockRpc((req, res) => {
+      const [{ fromBlock, toBlock }] = req.params;
+      ranges.push([fromBlock, toBlock]);
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({
+        jsonrpc: "2.0", id: req.id,
+        ...(throttled ? { error } : { result: [{ blockNumber: "0x8" }] })
+      }));
+    }, async url => {
+      const out = [{ blockNumber: "0x1" }];
+      const scan = () => getLogsAdaptive(url, ISSUER_1, 2, 15, out);
+      await assert.rejects(scan, { rpcError: error });
+      assert.deepEqual(ranges, [["0x2", "0xf"]], error.message);
+      assert.deepEqual(out, [{ blockNumber: "0x1" }]);
+      throttled = false;
+      await scan();
+      assert.deepEqual(ranges, [["0x2", "0xf"], ["0x2", "0xf"]]);
+      assert.deepEqual(out, [{ blockNumber: "0x1" }, { blockNumber: "0x8" }]);
+    });
+  }
+});

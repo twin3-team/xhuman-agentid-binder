@@ -670,13 +670,17 @@ export async function rpc(rpcUrl, method, params, opts = {}, fetchImpl = fetch) 
 const DEFAULT_BLOCK_CONCURRENCY = 8;
 const DEFAULT_MAX_LOGS = 100_000;
 const RANGE_ERROR_RE = /range|limit|exceed|too many|too wide|too large|more than|response size|timeout|window/i;
+const THROTTLE_ERROR_RE = /\b(?:rate[ _-]?limit(?:ed|ing|s)?|too many requests|quota|requests per second)\b/i;
 
 export function isRangeLimitError(err) {
   if (!err) return false;
   if (err.httpStatus === 413 || err.httpStatus === 504) return true;
   if (err.rpcError) {
+    // Providers also use -32005 for throttling. Splitting would increase request volume.
+    const message = String(err.rpcError.message ?? err.message ?? "");
+    if (err.rpcError.code === 429 || THROTTLE_ERROR_RE.test(message)) return false;
     if (err.rpcError.code === -32005) return true;
-    return RANGE_ERROR_RE.test(String(err.rpcError.message ?? err.message ?? ""));
+    return RANGE_ERROR_RE.test(message);
   }
   return false;
 }

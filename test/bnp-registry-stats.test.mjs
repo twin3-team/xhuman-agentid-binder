@@ -2521,3 +2521,25 @@ test("CLI identifies the failed snapshot getter and effective block before scann
     assert.equal(logRequests, 0);
   });
 });
+
+test("ownership transfer cancellation clears the nominee without changing the owner", () => {
+  const zero = "0x" + "0".repeat(40);
+  const transfer = (topic, from, to) => decodeLog({
+    topics: [topic, addrTopic(from), addrTopic(to)], data: "0x"
+  });
+  const events = [
+    transfer(TOPIC.OwnershipTransferred, zero, HUMAN_CTRL),
+    transfer(TOPIC.OwnershipTransferStarted, HUMAN_CTRL, ENT_CTRL),
+    transfer(TOPIC.OwnershipTransferStarted, HUMAN_CTRL, zero)
+  ];
+  const cancelled = replayRegistryEvents(events, { nowSec: 100 });
+  assert.equal(cancelled.state.owner, HUMAN_CTRL);
+  assert.equal(cancelled.state.pendingOwner, null);
+  assert.equal(cancelled.counts.ownershipTransferStartedEvents, 2);
+  assert.equal(cancelled.counts.ownershipTransferredEvents, 1);
+
+  events.push(transfer(TOPIC.OwnershipTransferStarted, HUMAN_CTRL, ISSUER_2));
+  const restarted = replayRegistryEvents(events, { nowSec: 100 });
+  assert.equal(restarted.state.pendingOwner, ISSUER_2);
+  assert.equal(restarted.state.owner, HUMAN_CTRL);
+});

@@ -321,7 +321,9 @@ function replayEvents(events, opts, snapshotEpoch) {
       owner = normAddr(e.newOwner);
       pendingOwner = null;
     } else if (e.event === "OwnershipTransferStarted") {
-      pendingOwner = normAddr(e.newOwner);
+      // Ownable2Step signals cancellation by nominating the zero address.
+      const nominee = normAddr(e.newOwner);
+      pendingOwner = nominee === "0x" + "0".repeat(40) ? null : nominee;
     } else if (e.event === "IssuerChanged") {
       if (!Number.isSafeInteger(e.epoch) || e.epoch < 1) {
         throw new Error("IssuerChanged event missing valid epoch");

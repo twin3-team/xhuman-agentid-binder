@@ -2044,6 +2044,29 @@ test("CLI rejects logs outside the effective scan before fetching their timestam
   });
 });
 
+test("getLogsAdaptive splits adjacent high safe integers without repeating the parent request", async () => {
+  const from = Number.MAX_SAFE_INTEGER - 2;
+  const to = from + 1;
+  const calls = [];
+  const out = [];
+  const rpcFn = async (_url, _method, [{ fromBlock, toBlock }]) => {
+    calls.push([fromBlock, toBlock]);
+    assert.ok(calls.length <= 3, "two blocks require at most one split");
+    if (fromBlock !== toBlock) {
+      throw Object.assign(new Error("range too wide"), { httpStatus: 413 });
+    }
+    return [{ blockNumber: fromBlock }];
+  };
+
+  await getLogsAdaptive("http://localhost", CONTRACT, from, to, out, { rpcFn });
+  assert.deepEqual(calls, [
+    [hex(from), hex(to)],
+    [hex(from), hex(from)],
+    [hex(to), hex(to)]
+  ]);
+  assert.deepEqual(out.map(log => log.blockNumber), [hex(from), hex(to)]);
+});
+
 test("CLI replays out-of-order logs within a block by numeric logIndex", async () => {
   const member = b32(122);
   const base = { address: CONTRACT, blockNumber: "0x5" };

@@ -708,7 +708,8 @@ export async function getLogsAdaptive(rpcUrl, contract, from, to, out, opts = {}
     for (const log of logs) out.push(log);
   } catch (e) {
     if (!isRangeLimitError(e) || to <= from) throw e;
-    const mid = Math.floor((from + to) / 2);
+    // Adding two safe block numbers can round the midpoint up to the upper bound.
+    const mid = from + Math.floor((to - from) / 2);
     const startLength = out.length;
     try {
       await getLogsAdaptive(rpcUrl, contract, from, mid, out, opts);

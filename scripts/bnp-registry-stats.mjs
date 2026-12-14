@@ -1011,8 +1011,11 @@ async function main() {
       removedLogs++;
       continue;
     }
-    if (l.address != null && String(l.address).toLowerCase() !== opts.contract) {
-      throw new Error(`eth_getLogs returned log for unexpected address ${String(l.address)}`);
+    if (Object.hasOwn(l, "address")) {
+      if (typeof l.address !== "string") throw new Error("eth_getLogs log.address must be a string when present");
+      if (l.address.toLowerCase() !== opts.contract) {
+        throw new Error(`eth_getLogs returned log for unexpected address ${l.address}`);
+      }
     }
     const bn = requireHexInt(l.blockNumber, "log.blockNumber");
     if (bn < opts.fromBlock || bn > toBlock) {

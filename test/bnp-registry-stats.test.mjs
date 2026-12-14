@@ -2355,7 +2355,7 @@ test("CLI refuses conflicting logs at one position before replaying either versi
   });
 });
 
-test("CLI requires a boolean removed field when present, even on duplicate logs", async () => {
+test("CLI validates removed and address types when present, even on duplicate logs", async () => {
   const log = {
     address: CONTRACT, blockNumber: "0xa", logIndex: "0x0", transactionHash: b32(102),
     topics: [TOPIC.Registered, b32(125), addrTopic(HUMAN_CTRL)],
@@ -2377,6 +2377,14 @@ test("CLI requires a boolean removed field when present, even on duplicate logs"
         assert.equal(err.code, 1);
         assert.equal(err.stdout, "");
         assert.match(err.stderr, /log\.removed must be a boolean/);
+        return true;
+      });
+    }
+    for (batch of [[{ ...log, address: [CONTRACT] }], [log, { ...log, address: null }]]) {
+      await assert.rejects(runCli(args), err => {
+        assert.equal(err.code, 1);
+        assert.equal(err.stdout, "");
+        assert.match(err.stderr, /log\.address must be a string/);
         return true;
       });
     }

@@ -725,6 +725,14 @@ export async function getLogsAdaptive(rpcUrl, contract, from, to, out, opts = {}
     if (out.length + logs.length > maxLogs) {
       throw Object.assign(new Error(`eth_getLogs exceeded maxLogs limit (${maxLogs})`), { nonRetryable: true });
     }
+    // Validate the exact request before combining batches and losing their boundaries.
+    for (const log of logs) {
+      if (log?.removed === true || log?.blockNumber === undefined) continue;
+      const bn = requireHexInt(log.blockNumber, "log.blockNumber");
+      if (bn < from || bn > to) {
+        throw new Error(`eth_getLogs returned block ${bn} outside scan range [${from}, ${to}]`);
+      }
+    }
     for (const log of logs) out.push(log);
   } catch (e) {
     if (!isRangeLimitError(e) || to <= from) {
@@ -1026,9 +1034,6 @@ async function main() {
       }
     }
     const bn = requireHexInt(l.blockNumber, "log.blockNumber");
-    if (bn < opts.fromBlock || bn > toBlock) {
-      throw new Error(`eth_getLogs returned block ${bn} outside scan range [${opts.fromBlock}, ${toBlock}]`);
-    }
     const li = requireHexInt(l.logIndex, "log.logIndex");
     // Even duplicate logs can supply or contradict the time for this block.
     if (l.blockTimestamp != null) {

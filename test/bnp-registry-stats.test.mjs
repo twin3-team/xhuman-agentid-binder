@@ -2543,3 +2543,32 @@ test("ownership transfer cancellation clears the nominee without changing the ow
   assert.equal(restarted.state.pendingOwner, ISSUER_2);
   assert.equal(restarted.state.owner, HUMAN_CTRL);
 });
+
+test("getLogsAdaptive rejects logs from a sibling range before appending a batch", async () => {
+  const prior = { blockNumber: "0x0" };
+  const out = [prior];
+  let misplaced = "0x3";
+  const rpcFn = async (_url, _method, [{ fromBlock, toBlock }]) => {
+    if (fromBlock === "0x1" && toBlock === "0x4") {
+      throw Object.assign(new Error("range too wide"), { httpStatus: 413 });
+    }
+    return [{ blockNumber: fromBlock }, { blockNumber: misplaced ?? toBlock }];
+  };
+  const scan = () => getLogsAdaptive("http://localhost", CONTRACT, 1, 4, out, { rpcFn });
+  await assert.rejects(scan(), {
+    logRange: { from: 1, to: 2 },
+    message: "eth_getLogs returned block 3 outside scan range [1, 2]"
+  });
+  assert.deepEqual(out, [prior]);
+
+  misplaced = "0x2";
+  await assert.rejects(scan(), {
+    logRange: { from: 3, to: 4 },
+    message: "eth_getLogs returned block 2 outside scan range [3, 4]"
+  });
+  assert.deepEqual(out, [prior]);
+
+  misplaced = null;
+  await scan();
+  assert.deepEqual(out.map(log => log.blockNumber), ["0x0", "0x1", "0x2", "0x3", "0x4"]);
+});

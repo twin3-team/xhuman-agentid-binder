@@ -994,7 +994,11 @@ async function main() {
   const latest = requireHexInt(await rpc(opts.rpcUrl, "eth_blockNumber", []), "eth_blockNumber");
   const toBlock = opts.toBlock === "latest" ? latest : Math.min(latest, opts.toBlock);
   if (opts.fromBlock > toBlock) {
-    throw new Error(`--from-block (${opts.fromBlock}) exceeds target block (${toBlock})`);
+    const retryBlock = opts.toBlock === "latest" ? opts.fromBlock : opts.toBlock;
+    throw new Error(
+      `--from-block (${opts.fromBlock}) exceeds target block (${toBlock}). ` +
+      `The node's latest block is ${latest}. Retry when the node reaches block ${retryBlock}.`
+    );
   }
   const latestBlockTs = await fetchBlockTimestamp(opts.rpcUrl, toBlock);
   const nowSec = opts.nowSec ?? latestBlockTs;

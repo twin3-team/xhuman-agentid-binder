@@ -284,6 +284,10 @@ If the snapshot shows epoch 2 but the scan starts after the only rotation, `stat
 
 #### Historical reports / 歷史報表
 
+If the node has not reached `--from-block`, the tool exits with code 1 without writing a report. Retry when the node reaches your requested end block, or the start block if you use `latest`.
+
+若節點尚未同步到 `--from-block`，工具會以代碼 1 結束，不寫入報表。請等節點同步到指定的結束區塊後再重試。若使用預設值 `latest`，同步到起始區塊即可重試。
+
 For a historical snapshot, start at or before the first registry event and set `--to-block` to the last block to include. Check `scannedBlocks.to` before using the counts. If the node is behind the requested block, a successful scan through the node's latest block still exits with code 0. Check stderr and `diagnostics.warnings`, then retry once the node catches up.
 
 查詢歷史狀態時，請從第一筆登記事件所在的區塊或更早處開始掃描，並用 `--to-block` 指定要納入的最後一個區塊。使用統計數字前，請核對 `scannedBlocks.to`。若節點尚未同步到指定高度，工具成功掃描至節點最新區塊後仍會以代碼 0 結束。請查看標準錯誤輸出和 `diagnostics.warnings`，等節點同步後再重試。

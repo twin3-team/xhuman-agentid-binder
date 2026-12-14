@@ -2143,10 +2143,19 @@ test("CLI rejects --from-block exceeding target block and unsafe hex integers", 
     if (method === "eth_blockNumber") return reply("0x10");
     return reply(null);
   }, async url => {
-    await assert.rejects(
-      runCli(["--contract", CONTRACT, "--rpc", url, "--from-block", "17"]),
-      err => err.code === 1 && /--from-block \(17\) exceeds target block \(16\)/.test(err.stderr)
-    );
+    for (const [args, retryBlock] of [[[], 17], [["--to-block", "25"], 25]]) {
+      await assert.rejects(
+        runCli(["--contract", CONTRACT, "--rpc", url, "--from-block", "17", ...args]),
+        err => {
+          assert.equal(err.code, 1);
+          assert.equal(err.stdout, "");
+          assert.match(err.stderr, /--from-block \(17\) exceeds target block \(16\)/);
+          assert.ok(err.stderr.includes("The node's latest block is 16."));
+          assert.ok(err.stderr.includes(`Retry when the node reaches block ${retryBlock}.`));
+          return true;
+        }
+      );
+    }
   });
 
   await withMockRpc(({ method, id }, res) => {

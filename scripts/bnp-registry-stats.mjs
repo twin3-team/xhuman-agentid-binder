@@ -665,7 +665,9 @@ export async function rpc(rpcUrl, method, params, opts = {}, fetchImpl = fetch) 
       }
       return j.result;
     } catch (e) {
-      if (e?.rpcError || e?.nonRetryable || a >= tries - 1) {
+      // Let the adaptive scanner narrow a timed-out range before retrying.
+      const splitRange = opts?.splitOnGatewayTimeout && e?.httpStatus === 504;
+      if (splitRange || e?.rpcError || e?.nonRetryable || a >= tries - 1) {
         const err = (e?.name === "TimeoutError" || e?.name === "AbortError")
           ? new Error(`RPC timeout after ${timeoutMs}ms for ${method}`, { cause: e })
           : (e instanceof Error ? e : new Error(String(e)));
@@ -717,6 +719,7 @@ export async function mapWithConcurrency(items, limit, fn) {
 
 export async function getLogsAdaptive(rpcUrl, contract, from, to, out, opts = {}) {
   const { maxLogs = DEFAULT_MAX_LOGS, rpcFn = rpc, ...rpcOpts } = opts ?? {};
+  if (rpcFn === rpc) rpcOpts.splitOnGatewayTimeout = from < to;
   try {
     const logs = await rpcFn(rpcUrl, "eth_getLogs", [{ address: contract, fromBlock: hex(from), toBlock: hex(to) }], rpcOpts);
     if (!Array.isArray(logs)) {

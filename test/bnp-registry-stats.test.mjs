@@ -1742,6 +1742,28 @@ test("replayRegistryEvents tracks partial-range Revoked/Suspended without prior 
   assert.equal(reinstatedRec?.controller, HUMAN_CTRL);
 });
 
+test("getLogsAdaptive counts prior windows and both halves against one maxLogs limit", async () => {
+  const prior = { blockNumber: "0x0" };
+  const out = [prior];
+  const ranges = [];
+  const rpcFn = async (_url, _method, [{ fromBlock, toBlock }]) => {
+    ranges.push([fromBlock, toBlock]);
+    if (fromBlock === "0x1" && toBlock === "0x4") {
+      throw Object.assign(new Error("range too wide"), { httpStatus: 413 });
+    }
+    return [{ blockNumber: fromBlock }, { blockNumber: toBlock }];
+  };
+  const scan = maxLogs => getLogsAdaptive("http://localhost", CONTRACT, 1, 4, out, { rpcFn, maxLogs });
+
+  // Each half fits alone. The second half exceeds the cumulative limit by one.
+  await assert.rejects(scan(4), { message: "eth_getLogs exceeded maxLogs limit (4)", nonRetryable: true });
+  assert.deepEqual(ranges, [["0x1", "0x4"], ["0x1", "0x2"], ["0x3", "0x4"]]);
+  assert.deepEqual(out, [prior]);
+
+  await scan(5);
+  assert.deepEqual(out.map(log => log.blockNumber), ["0x0", "0x1", "0x2", "0x3", "0x4"]);
+});
+
 test("getLogsAdaptive rolls back nested partial results on failure and permits a clean retry", async () => {
   const existing = { blockNumber: "0x0" };
   const out = [existing];

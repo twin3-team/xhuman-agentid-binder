@@ -414,6 +414,7 @@ test("E2E CLI scans JSON-RPC, bisects wide log ranges, infers initialIssuer, and
   const timestamps = { 10: 1000, 11: 1100, 20: 1500, 25: 2000 };
   const snapshotCalls = [];
   let ethGetLogsCalls = 0;
+  let failedScanRanges;
 
   const server = http.createServer((req, res) => {
     let body = "";
@@ -442,6 +443,10 @@ test("E2E CLI scans JSON-RPC, bisects wide log ranges, infers initialIssuer, and
         ethGetLogsCalls++;
         const from = Number(BigInt(params[0].fromBlock));
         const to = Number(BigInt(params[0].toBlock));
+        if (failedScanRanges) {
+          failedScanRanges.push([from, to]);
+          if (to === 11) return reply(null, { code: -32005, message: "block range too wide" });
+        }
         // Force getLogsAdaptive to bisect any range wider than 10 blocks.
         if (to - from > 10) return reply(null, { code: -32005, message: "block range too wide" });
         const matched = logs.filter(l => {
@@ -564,6 +569,22 @@ test("E2E CLI scans JSON-RPC, bisects wide log ranges, infers initialIssuer, and
     assert.equal(replay.scannedBlocks.to, 11);
     assert.deepEqual(replay.records.map(r => r.id), [idH]);
     assert.deepEqual(replay.pendingAcceptableOffers, []);
+
+    // A failed second half must not publish block 10's offer as still pending.
+    const previousReport = readFileSync(outFile);
+    failedScanRanges = [];
+    await assert.rejects(runCli([
+      "--contract", CONTRACT, "--rpc", rpcUrl, "--from-block", "10", "--to-block", "11",
+      "--out", outFile
+    ]), err => {
+      assert.equal(err.code, 1);
+      assert.equal(err.stdout, "");
+      assert.match(err.stderr, /FAILED: .*block range too wide/);
+      assert.doesNotMatch(err.stderr, /^active=/m);
+      return true;
+    });
+    assert.deepEqual(failedScanRanges, [[10, 11], [10, 10], [11, 11]]);
+    assert.deepEqual(readFileSync(outFile), previousReport);
   } finally {
     server.close();
     rmSync(dir, { recursive: true, force: true });

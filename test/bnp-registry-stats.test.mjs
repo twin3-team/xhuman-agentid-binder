@@ -2592,3 +2592,25 @@ test("getLogsAdaptive rejects logs from a sibling range before appending a batch
   await scan();
   assert.deepEqual(out.map(log => log.blockNumber), ["0x0", "0x1", "0x2", "0x3", "0x4"]);
 });
+
+test("getLogsAdaptive splits HTTP 504 ranges immediately but retries transient single-block timeouts", async () => {
+  const ranges = [];
+  let retryFirstBlock = true;
+  await withMockRpc(({ params, id }, res) => {
+    const { fromBlock, toBlock } = params[0];
+    ranges.push([Number(fromBlock), Number(toBlock)]);
+    if (fromBlock !== toBlock || retryFirstBlock) {
+      if (fromBlock === toBlock) retryFirstBlock = false;
+      res.writeHead(504);
+      return res.end("gateway timeout");
+    }
+    res.end(JSON.stringify({ jsonrpc: "2.0", id, result: [{ blockNumber: fromBlock }] }));
+  }, async url => {
+    const out = [];
+    await getLogsAdaptive(url, CONTRACT, 1, 4, out, { backoffMs: 0 });
+    assert.deepEqual(out.map(log => log.blockNumber), ["0x1", "0x2", "0x3", "0x4"]);
+    assert.deepEqual(ranges, [
+      [1, 4], [1, 2], [1, 1], [1, 1], [2, 2], [3, 4], [3, 3], [4, 4]
+    ]);
+  });
+});

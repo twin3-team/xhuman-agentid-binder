@@ -2295,3 +2295,31 @@ test("CLI refuses conflicting logs at one position before replaying either versi
     assert.match(stderr, /duplicateLogs=1\b/);
   });
 });
+
+test("CLI reports only the failing eth_getLogs subrange after nested splits", async () => {
+  const ranges = [];
+  await withMockRpc(({ method, params, id }, res) => {
+    const reply = (result, error) => res.end(JSON.stringify({ jsonrpc: "2.0", id, result, error }));
+    if (method === "eth_chainId") return reply("0x38");
+    if (method === "eth_blockNumber") return reply("0x11");
+    if (method === "eth_getBlockByNumber") return reply({ timestamp: "0x64" });
+    if (method === "eth_call") return reply(params[0].data === SEL.issuerEpoch ? b32(1) : addrTopic(ISSUER_1));
+    if (method === "eth_getLogs") {
+      const from = Number(params[0].fromBlock);
+      const to = Number(params[0].toBlock);
+      ranges.push([from, to]);
+      if (to - from > 1) return reply(null, { code: -32005, message: "range too wide" });
+      if (from === 14) return reply(null, { code: -32601, message: "history unavailable" });
+      return reply([]);
+    }
+    return reply(null);
+  }, async url => {
+    await assert.rejects(runCli(["--contract", CONTRACT, "--rpc", url, "--from-block", "10"]), err => {
+      assert.equal(err.code, 1);
+      assert.equal(err.stdout, "");
+      assert.equal(err.stderr.trim(), "FAILED: blocks [14, 15]: RPC eth_getLogs error (-32601): history unavailable");
+      return true;
+    });
+    assert.deepEqual(ranges, [[10, 17], [10, 13], [10, 11], [12, 13], [14, 17], [14, 15]]);
+  });
+});

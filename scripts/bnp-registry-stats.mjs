@@ -714,7 +714,11 @@ export async function getLogsAdaptive(rpcUrl, contract, from, to, out, opts = {}
     }
     for (const log of logs) out.push(log);
   } catch (e) {
-    if (!isRangeLimitError(e) || to <= from) throw e;
+    if (!isRangeLimitError(e) || to <= from) {
+      // Keep the original error for callers, including its retry metadata.
+      trySetProp(e, "logRange", { from, to });
+      throw e;
+    }
     // Adding two safe block numbers can round the midpoint up to the upper bound.
     const mid = from + Math.floor((to - from) / 2);
     const startLength = out.length;
@@ -1087,7 +1091,9 @@ async function main() {
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   main().catch(e => {
-    console.error("FAILED:", e.message);
+    const range = e.logRange;
+    const context = range ? `blocks [${range.from}, ${range.to}]: ` : "";
+    console.error("FAILED:", context + e.message);
     if (e?.isCliUsageError) console.error("Run with --help for usage.");
     process.exit(1);
   });

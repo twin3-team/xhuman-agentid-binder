@@ -2592,3 +2592,37 @@ test("getLogsAdaptive rejects logs from a sibling range before appending a batch
   await scan();
   assert.deepEqual(out.map(log => log.blockNumber), ["0x0", "0x1", "0x2", "0x3", "0x4"]);
 });
+
+test("CLI locates malformed snapshot results at the effective block without printing the response", async () => {
+  let field, value;
+  let logRequests = 0;
+  await withMockRpc(({ method, params, id }, res) => {
+    const reply = result => res.end(JSON.stringify({ jsonrpc: "2.0", id, result }));
+    if (method === "eth_chainId") return reply("0x38");
+    if (method === "eth_blockNumber") return reply("0xa");
+    if (method === "eth_getBlockByNumber") return reply({ timestamp: "0x64" });
+    if (method === "eth_call") {
+      if (params[0].data === SEL[field]) return reply(value);
+      return reply(params[0].data === SEL.issuerEpoch ? b32(1) : addrTopic(ISSUER_1));
+    }
+    if (method === "eth_getLogs") logRequests++;
+    return reply([]);
+  }, async url => {
+    let reason;
+    for ([field, value, reason] of [
+      ["owner", "invalid\nprovider payload", "empty or invalid word"],
+      ["issuer", "0x" + "f".repeat(64), "invalid address padding"],
+      ["issuerEpoch", "0x" + "f".repeat(64), "exceeds safe integer range"]
+    ]) {
+      await assert.rejects(runCli(["--contract", CONTRACT, "--rpc", url, "--to-block", "12"]), err => {
+        assert.equal(err.code, 1);
+        assert.equal(err.stdout, "");
+        assert.ok(err.stderr.startsWith(`FAILED: block 10, ${field}(): `), err.stderr);
+        assert.ok(err.stderr.includes(reason));
+        assert.doesNotMatch(err.stderr, /provider payload/);
+        return true;
+      });
+    }
+    assert.equal(logRequests, 0);
+  });
+});

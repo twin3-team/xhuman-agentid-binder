@@ -926,7 +926,7 @@ export function buildStatsReport(params) {
 const requireWordResult = (res, label, contract) => {
   if (typeof res !== "string" || !/^0x[0-9a-fA-F]{64}$/.test(res)) {
     throw new Error(
-      `eth_call ${label} returned empty or invalid word (${String(res)}); verify --contract ${contract} is a deployed BusinessNetworkRegistry`
+      `eth_call ${label} returned empty or invalid word; verify --contract ${contract} is a deployed BusinessNetworkRegistry`
     );
   }
   return res;
@@ -996,17 +996,18 @@ async function main() {
   const latestBlockTs = await fetchBlockTimestamp(opts.rpcUrl, toBlock);
   const nowSec = opts.nowSec ?? latestBlockTs;
 
-  const call = async field => {
+  const call = async (field, decode) => {
     try {
-      return await rpc(opts.rpcUrl, "eth_call", [{ to: opts.contract, data: SEL[field] }, hex(toBlock)]);
+      const result = await rpc(opts.rpcUrl, "eth_call", [{ to: opts.contract, data: SEL[field] }, hex(toBlock)]);
+      return decode(result, `${field}()`, opts.contract);
     } catch (err) {
       throw new Error(`block ${toBlock}, ${field}(): ${err.message}`, { cause: err });
     }
   };
   const [onChainOwner, onChainIssuer, onChainEpoch] = await Promise.all([
-    call("owner").then(r => requireAddressResult(r, "owner()", opts.contract)),
-    call("issuer").then(r => requireAddressResult(r, "issuer()", opts.contract)),
-    call("issuerEpoch").then(r => requireHexInt(requireWordResult(r, "issuerEpoch()", opts.contract), "issuerEpoch()"))
+    call("owner", requireAddressResult),
+    call("issuer", requireAddressResult),
+    call("issuerEpoch", (result, label, contract) => requireHexInt(requireWordResult(result, label, contract), label))
   ]);
 
   const raw = [];

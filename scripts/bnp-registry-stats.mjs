@@ -982,6 +982,7 @@ async function main() {
   }
   const keyed = [];
   const seenLogs = new Map();
+  const blockTime = { [toBlock]: latestBlockTs };
   let removedLogs = 0;
   let duplicateLogs = 0;
   for (const l of raw) {
@@ -1001,6 +1002,14 @@ async function main() {
       throw new Error(`eth_getLogs returned block ${bn} outside scan range [${opts.fromBlock}, ${toBlock}]`);
     }
     const li = requireHexInt(l.logIndex, "log.logIndex");
+    // Even duplicate logs can supply or contradict the time for this block.
+    if (l.blockTimestamp != null) {
+      const timestamp = requireHexInt(l.blockTimestamp, `log.blockTimestamp@${bn}`);
+      if (bn in blockTime && blockTime[bn] !== timestamp) {
+        throw new Error(`eth_getLogs returned conflicting timestamps at block ${bn}, logIndex ${li}`);
+      }
+      blockTime[bn] = timestamp;
+    }
     const key = `${bn}:${li}`;
     const previous = seenLogs.get(key);
     if (previous) {
@@ -1016,17 +1025,9 @@ async function main() {
   }
   keyed.sort((a, b) => a.bn - b.bn || a.li - b.li);
 
-  const blockTime = { [toBlock]: latestBlockTs };
   const missingBlocks = new Set();
-  for (const { l, bn } of keyed) {
-    if (bn in blockTime) continue;
-    if (l.blockTimestamp != null) {
-      blockTime[bn] = requireHexInt(l.blockTimestamp, `log.blockTimestamp@${bn}`);
-      // A later log can supply the timestamp for the entire block.
-      missingBlocks.delete(bn);
-    } else {
-      missingBlocks.add(bn);
-    }
+  for (const { bn } of keyed) {
+    if (!(bn in blockTime)) missingBlocks.add(bn);
   }
   await mapWithConcurrency([...missingBlocks], DEFAULT_BLOCK_CONCURRENCY, async (bn) => {
     const blk = requireBlock(

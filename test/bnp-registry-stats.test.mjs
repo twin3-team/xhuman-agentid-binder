@@ -2377,3 +2377,41 @@ test("CLI reports only the failing eth_getLogs subrange after nested splits", as
     assert.deepEqual(ranges, [[10, 17], [10, 13], [10, 11], [12, 13], [14, 17], [14, 15]]);
   });
 });
+
+test("CLI rejects conflicting block timestamps before replay and recovers with consistent logs", async () => {
+  const log = {
+    address: CONTRACT, blockNumber: "0x9", logIndex: "0x0", blockTimestamp: hex(900),
+    topics: [TOPIC.Registered, b32(127), addrTopic(HUMAN_CTRL)], data: dataWords(1, 5000, 1)
+  };
+  let batch;
+  await withMockRpc(({ method, params, id }, res) => {
+    const reply = result => res.end(JSON.stringify({ jsonrpc: "2.0", id, result }));
+    if (method === "eth_chainId") return reply("0x38");
+    if (method === "eth_blockNumber") return reply("0xa");
+    if (method === "eth_getBlockByNumber") return reply(params[0] === "0xa" ? { timestamp: hex(1000) } : null);
+    if (method === "eth_call") return reply(params[0].data === SEL.issuerEpoch ? b32(1) : addrTopic(ISSUER_1));
+    if (method === "eth_getLogs") return reply(batch);
+    return reply(null);
+  }, async url => {
+    const args = ["--contract", CONTRACT, "--rpc", url];
+    const changed = { ...log, blockTimestamp: hex(901) };
+    for (const [logs, expected] of [
+      [[log, { ...changed, logIndex: "0x1" }], /conflicting timestamps at block 9, logIndex 1/],
+      [[changed, log], /conflicting timestamps at block 9, logIndex 0/],
+      [[{ ...log, blockNumber: "0xa" }], /conflicting timestamps at block 10, logIndex 0/],
+      [[log, { ...log, blockTimestamp: "invalid" }], /log.blockTimestamp@9/]
+    ]) {
+      batch = logs;
+      await assert.rejects(runCli(args), err => {
+        assert.equal(err.code, 1);
+        assert.equal(err.stdout, "");
+        assert.match(err.stderr, expected);
+        return true;
+      });
+    }
+    batch = [{ ...log, blockTimestamp: null }, log, log];
+    const { stdout, stderr } = await runCli(args);
+    assert.equal(JSON.parse(stdout).counts.activeRecords, 1);
+    assert.match(stderr, /duplicateLogs=2\b/);
+  });
+});

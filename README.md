@@ -272,7 +272,15 @@ node scripts/bnp-registry-stats.mjs --contract <0x40-hex> [--rpc URL] [--from-bl
 node --test test/bnp-registry-stats.test.mjs   # decoder, replay, CLI, and schema self-tests
 ```
 
-Pass `--initial-issuer` if `issuerEpoch > 1` (the constructor sets `issuer` without emitting `IssuerChanged`).
+#### Issuer history / 發行方歷程
+
+`--initial-issuer` optionally supplies the original issuer address. If omitted, the tool uses `onChainSnapshot.issuer` at epoch 1. After a rotation, replay takes `state.issuer` from the last `IssuerChanged` event in the scan.
+
+`--initial-issuer` 可用來指定最初的發行方地址。若未指定且 `issuerEpoch` 為 1，工具會採用 `onChainSnapshot.issuer`。發行方輪替後，工具會依掃描範圍內最後一筆 `IssuerChanged` 事件更新 `state.issuer`。
+
+If the snapshot shows epoch 2 but the scan starts after the only rotation, `state.issuer` stays `null` or retains the supplied original address. Check `diagnostics.warnings` and rescan from the first registry event to recover the missing history.
+
+若快照顯示 `issuerEpoch` 為 2，但掃描起點晚於唯一一次輪替，`state.issuer` 會是 `null`，或保留手動指定的初始地址。請查看 `diagnostics.warnings`，並從第一筆登記事件所在的區塊重新掃描，補齊輪替紀錄。
 
 #### Historical reports / 歷史報表
 

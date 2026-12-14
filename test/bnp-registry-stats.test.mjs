@@ -278,6 +278,28 @@ test("buildStatsReport emits bnp-registry-stats/v1 schema, resolves epoch-1 issu
   assert.ok(drifted.diagnostics.warnings.some(m => m.includes("Replayed issuerEpoch")));
 });
 
+test("epoch 2 issuer replay needs the rotation event even when the original issuer is supplied", () => {
+  const rotation = { event: "IssuerChanged", blockNumber: 10, issuer: ISSUER_2, epoch: 2 };
+  const scan = (fromBlock, initialIssuer) => buildStatsReport({
+    rpcUrl: "https://rpc.example", chainId: 56, contract: CONTRACT,
+    fromBlock, toBlock: 20, nowSec: 300, initialIssuer,
+    onChainSnapshot: { owner: HUMAN_CTRL, issuer: ISSUER_2, issuerEpoch: 2 },
+    events: [rotation].filter(event => event.blockNumber >= fromBlock)
+  });
+
+  for (const initialIssuer of [null, ISSUER_1]) {
+    const partial = scan(11, initialIssuer);
+    assert.equal(partial.state.issuer, initialIssuer);
+    assert.equal(partial.onChainSnapshot.issuer, ISSUER_2);
+    assert.ok(partial.diagnostics.warnings.some(w => w.includes("Replayed issuerEpoch")));
+
+    const complete = scan(10, initialIssuer);
+    assert.equal(complete.state.issuer, ISSUER_2);
+    assert.equal(complete.state.issuerEpoch, 2);
+    assert.deepEqual(complete.diagnostics.warnings, []);
+  }
+});
+
 test("report excludes stale offers when the snapshot shows a missing issuer rotation", () => {
   const reportAt = issuerEpoch => buildStatsReport({
     rpcUrl: "https://rpc.example", chainId: 56, contract: ENT_CTRL,

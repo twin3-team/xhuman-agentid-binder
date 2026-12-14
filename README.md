@@ -12,7 +12,7 @@ IXHumanAgentBinder(binder).isVerifiedHuman(agentWallet); // true = Agent ID hold
 
 **Live product:** <https://xhuman.id/agent-binder> · **Contract:** [`0x041EE457…7fb0`](https://bscscan.com/address/0x041EE45770F954419cd1040598ebb64A0a777fb0#code) (BNB Chain, verified) · **License:** MIT
 
-Contents: [Product overview](#product-overview) · [System architecture](#system-architecture) · [Binance Agent ID integration](#binance-agent-id-integration) · [Verified smart contract](#verified-smart-contract) · [Contract addresses](#contracts-bnb-chain-mainnet-chain-56) · [Deployment transaction](#deployment-transaction) · [Security model](#security-model) · [Owner & signer permissions](#owner--privileged-roles) · [Revocation mechanism](#revocation-mechanism) · [Test results](#test-results) · [API / JSON schema](#api--json-schema) · [Third-party agent example](#third-party-agent-integration-example) · [Live product](#live-product) · [Known limitations](#known-limitations) · [License](#license)
+Contents: [Product overview](#product-overview) · [System architecture](#system-architecture) · [Binance Agent ID integration](#binance-agent-id-integration) · [Verified smart contract](#verified-smart-contract) · [Contract addresses](#contracts-bnb-chain-mainnet-chain-56) · [Deployment transaction](#deployment-transaction) · [Security model](#security-model) · [Owner & signer permissions](#owner--privileged-roles) · [Revocation mechanism](#revocation-mechanism) · [Test results](#test-results) · [API / JSON schema](#api--json-schema) · [Third-party agent example](#third-party-agent-integration-example) · [Live product](#live-product) · [Draft reference: BusinessNetworkRegistry](#draft-reference-businessnetworkregistry) · [Known limitations](#known-limitations) · [License](#license)
 
 ## Product overview
 
@@ -45,7 +45,7 @@ SBT holder changed since binding.
  any web client  ── https://xhuman.id/agent/<name>.ai[.json] ─────► public "verified human" card (derived from the chain)
 ```
 
-* **On-chain:** `XHumanAgentBinder` (this repo, `src/`). Holds no funds, no upgrade path, immutable registry/SBT addresses.
+* **On-chain:** `XHumanAgentBinder` (`src/XHumanAgentBinder.sol`). Holds no funds, no upgrade path, immutable registry/SBT addresses. (Note: `src/BusinessNetworkRegistry.sol` in this repo is a separate, undeployed draft reference contract; see [Draft reference: BusinessNetworkRegistry](#draft-reference-businessnetworkregistry).)
 * **Off-chain (xHuman.ID):** signs the consent attestation after the human logs in; serves the web page `/agent-binder` and the public card + JSON twin. The card is a read-only projection of chain state; consumers that need current authorization must read the contract.
 * **Consumers:** any contract or agent calls the views directly; see the [third-party example](#third-party-agent-integration-example).
 
@@ -236,6 +236,71 @@ cd examples/third-party-agent && npm test && node src/cli.mjs verify twin3.ai   
 ## Live product
 
 <https://xhuman.id/agent-binder> — the Binance Agent ID × xHuman ID page: log in to xHuman → connect the wallet that holds the Agent ID → bind (the Agent ID wallet sends the transaction) → unbind. Each bound agent gets a public card at `https://xhuman.id/agent/<name>.ai`.
+
+## Draft reference: BusinessNetworkRegistry
+
+> **Status: Undeployed Draft Reference (`src/BusinessNetworkRegistry.sol`)** — Separate from the live `XHumanAgentBinder` v1.1 contract above. Not deployed, not audited, and not included in `script/Deploy.s.sol`; do not deploy as-is.
+
+`BusinessNetworkRegistry` is a minimal, non-upgradeable (`Ownable2Step`, `renounceOwnership()` disabled) opt-in registry reference for `Human` / `Enterprise` memberships identified by an opaque, randomly allocated `bytes32 id` (no PII, no token/payment logic).
+
+### Key differences from `XHumanAgentBinder`
+
+* **Constructor argument order:** `BusinessNetworkRegistry(address initialOwner, address initialIssuer)` takes `owner` first (unlike `XHumanAgentBinder`, where `owner` is last).
+* **Issuer rotation (`setIssuer`) semantics:** Advancing `issuerEpoch` invalidates **only unaccepted offers**. Already-accepted records remain active until `validUntil`, controller `revoke`, or new-issuer `suspend` (unlike `XHumanAgentBinder.setSigner`, which voids all existing bindings at once).
+* **TOCTOU-bound acceptance:** Controllers must pass the exact terms they inspected: `acceptEnrollment(bytes32 id, Kind expectedKind, uint64 expectedValidUntil, uint64 expectedEpoch)`. If the issuer replaced the offer or rotated `issuerEpoch`, acceptance reverts.
+* **Suspension vs. final revocation:**
+  * `suspend(bytes32 id)` (issuer-only): non-final deactivation of an active record; also clears any pending offer for `id`. Reinstatement requires a fresh `offerEnrollment` and controller `acceptEnrollment`.
+  * `revoke(bytes32 id)` (controller-only): **final** revocation; clears any pending offer and permanently prevents re-offering that `id`.
+
+### Reference interface
+
+| Function | Caller | Purpose |
+|---|---|---|
+| `setIssuer(address next)` | `owner` | Rotates `issuer`, increments `issuerEpoch`, invalidates unaccepted offers |
+| `offerEnrollment(bytes32 id, address controller, Kind kind, uint64 validUntil)` | `issuer` | Creates/overwrites an offer (`validUntil` must be `> block.timestamp` and `<= block.timestamp + 365 days`; live unsuspended records can only be offered a strict `validUntil` extension) |
+| `acceptEnrollment(bytes32 id, Kind expectedKind, uint64 expectedValidUntil, uint64 expectedEpoch)` | `controller` | Accepts exact inspected offer; active unsuspended records can only extend `validUntil` |
+| `isActive(bytes32 id) → bool` | any (`view`) | `true` iff registered, not `revoked`, not `suspended`, and `validUntil > block.timestamp` |
+| `suspend(bytes32 id)` | `issuer` | Non-final suspension of a non-revoked, non-suspended record |
+| `revoke(bytes32 id)` | `controller` | Final, irreversible revocation |
+
+### Reference observability script
+
+[`scripts/bnp-registry-stats.mjs`](scripts/bnp-registry-stats.mjs) is a zero-dependency (Node >= 18), read-only event-replay and observability script for `BusinessNetworkRegistry`. It scans contract logs (`eth_getLogs` + `eth_call` at the target block) and outputs a `bnp-registry-stats/v1` JSON report with active `Human` / `Enterprise` counts, expired/suspended/revoked counts, pending acceptable offers, and silently invalidated offers.
+
+```bash
+node scripts/bnp-registry-stats.mjs --contract <0x40-hex> [--rpc URL] [--from-block N] [--to-block latest|N] [--initial-issuer 0x40-hex] [--now SEC] [--out FILE]
+node --test test/bnp-registry-stats.test.mjs   # decoder, replay, CLI, and schema self-tests
+```
+
+#### Issuer history / 發行方歷程
+
+`--initial-issuer` optionally supplies the original issuer address. If omitted, the tool uses `onChainSnapshot.issuer` at epoch 1. After a rotation, replay takes `state.issuer` from the last `IssuerChanged` event in the scan.
+
+`--initial-issuer` 可用來指定最初的發行方地址。若未指定且 `issuerEpoch` 為 1，工具會採用 `onChainSnapshot.issuer`。發行方輪替後，工具會依掃描範圍內最後一筆 `IssuerChanged` 事件更新 `state.issuer`。
+
+If the snapshot shows epoch 2 but the scan starts after the only rotation, `state.issuer` stays `null` or retains the supplied original address. Check `diagnostics.warnings` and rescan from the first registry event to recover the missing history.
+
+若快照顯示 `issuerEpoch` 為 2，但掃描起點晚於唯一一次輪替，`state.issuer` 會是 `null`，或保留手動指定的初始地址。請查看 `diagnostics.warnings`，並從第一筆登記事件所在的區塊重新掃描，補齊輪替紀錄。
+
+#### Historical reports / 歷史報表
+
+If the node has not reached `--from-block`, the tool exits with code 1 without writing a report. Retry when the node reaches your requested end block, or the start block if you use `latest`.
+
+若節點尚未同步到 `--from-block`，工具會以代碼 1 結束，不寫入報表。請等節點同步到指定的結束區塊後再重試。若使用預設值 `latest`，同步到起始區塊即可重試。
+
+For a historical snapshot, start at or before the first registry event and set `--to-block` to the last block to include. Check `scannedBlocks.to` before using the counts. If the node is behind the requested block, a successful scan through the node's latest block still exits with code 0. Check stderr and `diagnostics.warnings`, then retry once the node catches up.
+
+查詢歷史狀態時，請從第一筆登記事件所在的區塊或更早處開始掃描，並用 `--to-block` 指定要納入的最後一個區塊。使用統計數字前，請核對 `scannedBlocks.to`。若節點尚未同步到指定高度，工具成功掃描至節點最新區塊後仍會以代碼 0 結束。請查看標準錯誤輸出和 `diagnostics.warnings`，等節點同步後再重試。
+
+`--now` sets the expiry check time in Unix seconds (`nowSec`). It defaults to the timestamp of the last block scanned. For example, if block 10 contains an offer and block 11 registers the member, `--to-block 10` shows the offer. With `--to-block 11`, setting `--now` to block 10's timestamp still shows the registration.
+
+`--now` 以 Unix 秒數指定判斷是否到期的時間（`nowSec`），預設採用實際掃描的最後一個區塊時間。假設區塊 10 發出邀請，區塊 11 完成登記，使用 `--to-block 10` 會看到邀請。使用 `--to-block 11` 時，即使把 `--now` 設為區塊 10 的時間，報表仍會顯示登記紀錄。
+
+### Reference limitations (pre-release blockers)
+
+* Missing production-grade identity/issuer proof integration, privacy assessment, controller recovery/rotation, testnet audit, and authorized chain selection.
+* First-accepted `(controller, kind)` binding for an `id` is permanent in this minimal reference; `offerEnrollment` / `acceptEnrollment` revert with `AlreadyRegistered()` if a different controller or kind is used.
+* Not yet aligned with full BNP RFC v0.1 items (no `protocolVersion` field/getter, non-idempotent re-acceptance while active with same/shorter `validUntil`, no `cancelOffer`).
 
 ## Known limitations
 

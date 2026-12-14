@@ -2199,12 +2199,15 @@ test("CLI replays out-of-order logs within a block by numeric logIndex", async (
 });
 
 test("CLI checks returned block numbers before using target or historical timestamps", async () => {
-  let wrongBlock;
+  let wrongBlock, failedBlock;
   await withMockRpc(({ method, params, id }, res) => {
     const reply = result => res.end(JSON.stringify({ jsonrpc: "2.0", id, result }));
     if (method === "eth_chainId") return reply("0x38");
     if (method === "eth_blockNumber") return reply("0xa");
     if (method === "eth_getBlockByNumber") {
+      if (params[0] === failedBlock) {
+        return res.end(JSON.stringify({ jsonrpc: "2.0", id, error: { code: -32001, message: "block unavailable" } }));
+      }
       const number = params[0] === wrongBlock ? "0xb" : params[0];
       return reply({ number, timestamp: "0x64" });
     }
@@ -2217,6 +2220,16 @@ test("CLI checks returned block numbers before using target or historical timest
   }, async url => {
     const scan = () => runCli(["--contract", CONTRACT, "--rpc", url]);
     assert.equal(JSON.parse((await scan()).stdout).counts.activeRecords, 1);
+    for (failedBlock of ["0xa", "0x4"]) {
+      await assert.rejects(scan(), err => {
+        assert.equal(err.code, 1);
+        assert.equal(err.stdout, "");
+        assert.equal(err.stderr.trim(),
+          `FAILED: block ${Number(failedBlock)}: RPC eth_getBlockByNumber error (-32001): block unavailable`);
+        return true;
+      });
+    }
+    failedBlock = undefined;
     for (wrongBlock of ["0xa", "0x4"]) {
       await assert.rejects(scan(), err => err.code === 1 && err.stdout === "" &&
         err.stderr.includes(`eth_getBlockByNumber(${Number(wrongBlock)}) returned block 11`));

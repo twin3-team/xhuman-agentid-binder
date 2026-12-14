@@ -1008,8 +1008,21 @@ async function main() {
   }
 
   const text = JSON.stringify(result, null, 2);
-  if (opts.out) writeFileSync(opts.out, text + "\n");
-  else console.log(text);
+  if (opts.out) {
+    try {
+      writeFileSync(opts.out, text + "\n");
+    } catch (err) {
+      const hint = {
+        ENOENT: "Create the parent directory or choose an existing one.",
+        ENOTDIR: "A file was used as a parent directory. Check the output path.",
+        EISDIR: "Include a file name after the directory.",
+        ENOSPC: "Choose a location with enough free space."
+      }[err.code] ?? "Choose a writable file or omit --out to print JSON to stdout.";
+      throw new Error(`Could not write report to --out ${JSON.stringify(opts.out)} (${err.code ?? "write error"}). ${hint}`, { cause: err });
+    }
+  } else {
+    console.log(text);
+  }
 
   // Keep raw event metadata in JSON. A shortened scan already has its own notice.
   if (hasReplayWarnings) {

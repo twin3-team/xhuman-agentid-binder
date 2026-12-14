@@ -1467,7 +1467,7 @@ test("replayRegistryEvents and rpc handle null options, HTTP 408 retry, HTTP 401
   );
   assert.equal(attempts401, 1);
 
-  // 5) CLI fails cleanly when --out targets a non-existent directory
+  // 5) File output failures should explain how to retry without reporting success.
   await withMockRpc((req, res) => {
     res.writeHead(200, { "content-type": "application/json" });
     if (req.method === "eth_chainId") return res.end(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: "0x38" }));
@@ -1481,10 +1481,22 @@ test("replayRegistryEvents and rpc handle null options, HTTP 408 retry, HTTP 401
     if (req.method === "eth_getLogs") return res.end(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: [] }));
     res.end(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: null }));
   }, async url => {
-    await assert.rejects(
-      runCli(["--contract", CONTRACT, "--rpc", url, "--from-block", "0", "--to-block", "0", "--out", "/nonexistent_bnp_dir/out.json"]),
-      err => err.code === 1 && /FAILED:/.test(err.stderr) && /ENOENT/.test(err.stderr)
-    );
+    for (const [path, hint] of [
+      ["/nonexistent_bnp_dir/out.json", /ENOENT.*parent directory/],
+      [tmpdir(), /EISDIR.*file name/]
+    ]) {
+      await assert.rejects(
+        runCli(["--contract", CONTRACT, "--rpc", url, "--from-block", "0", "--to-block", "0", "--out", path]),
+        err => {
+          assert.equal(err.code, 1);
+          assert.equal(err.stdout, "");
+          assert.match(err.stderr, /^FAILED: Could not write report to --out/);
+          assert.match(err.stderr, hint);
+          assert.doesNotMatch(err.stderr, /active=|Run with --help/);
+          return true;
+        }
+      );
+    }
   });
 });
 

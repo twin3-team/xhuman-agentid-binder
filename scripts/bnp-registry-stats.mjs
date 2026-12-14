@@ -912,6 +912,12 @@ const requireBlock = (block, blockTag) => {
   if (!block || typeof block !== "object" || block.timestamp == null) {
     throw new Error(`eth_getBlockByNumber(${blockTag}) returned null or missing timestamp`);
   }
+  if (block.number !== undefined) {
+    const number = requireHexInt(block.number, `block[${blockTag}].number`);
+    if (number !== blockTag) {
+      throw new Error(`eth_getBlockByNumber(${blockTag}) returned block ${number}`);
+    }
+  }
   return block;
 };
 

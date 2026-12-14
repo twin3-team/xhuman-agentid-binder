@@ -2119,3 +2119,29 @@ test("CLI replays out-of-order logs within a block by numeric logIndex", async (
     assert.equal(counts.activeRecords, 0);
   });
 });
+
+test("CLI checks returned block numbers before using target or historical timestamps", async () => {
+  let wrongBlock;
+  await withMockRpc(({ method, params, id }, res) => {
+    const reply = result => res.end(JSON.stringify({ jsonrpc: "2.0", id, result }));
+    if (method === "eth_chainId") return reply("0x38");
+    if (method === "eth_blockNumber") return reply("0xa");
+    if (method === "eth_getBlockByNumber") {
+      const number = params[0] === wrongBlock ? "0xb" : params[0];
+      return reply({ number, timestamp: "0x64" });
+    }
+    if (method === "eth_call") return reply(params[0].data === SEL.issuerEpoch ? b32(1) : addrTopic(ISSUER_1));
+    if (method === "eth_getLogs") return reply([{
+      address: CONTRACT, blockNumber: "0x4", logIndex: "0x0",
+      topics: [TOPIC.Registered, b32(1), addrTopic(HUMAN_CTRL)], data: dataWords(1, 500, 1)
+    }]);
+    return reply(null);
+  }, async url => {
+    const scan = () => runCli(["--contract", CONTRACT, "--rpc", url]);
+    assert.equal(JSON.parse((await scan()).stdout).counts.activeRecords, 1);
+    for (wrongBlock of ["0xa", "0x4"]) {
+      await assert.rejects(scan(), err => err.code === 1 && err.stdout === "" &&
+        err.stderr.includes(`eth_getBlockByNumber(${Number(wrongBlock)}) returned block 11`));
+    }
+  });
+});
